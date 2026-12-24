@@ -854,7 +854,16 @@ fn the_background_check_tells_each_update_once() {
         .with("io.x.One", |r| r.offer = Some(("newer".into(), "3".into())));
     t.later(24);
     t.tick();
-    assert_eq!(t.notices().len(), 1);
+    // only what is new, not everything that waits
+    let notices = t.notices();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(
+        (&notices[0]["apps"], &notices[0]["addons"]),
+        (&json!(["One"]), &json!(0))
+    );
+    t.later(24);
+    t.tick();
+    assert!(t.notices().is_empty());
 }
 
 #[test]
@@ -921,7 +930,12 @@ fn skipped_apps_and_switched_off_notifications_stay_quiet() {
     t.option("notify", json!(true));
     t.later(24);
     t.tick();
-    assert_eq!(t.notices()[0]["apps"], json!(["Two"]));
+    // the add-on is new; Two was on the screen already
+    let notice = &t.notices()[0];
+    assert_eq!(
+        (&notice["apps"], &notice["addons"]),
+        (&json!([]), &json!(1))
+    );
     assert!(
         t.run(t.service.clone().set_skipped(("nothing".into(), true)))
             .is_err()

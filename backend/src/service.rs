@@ -1016,12 +1016,17 @@ impl<C: Console + 'static> Service<C> {
             if news.is_subset(&checked.notified) {
                 return;
             }
-            let apps = checked.apps().filter(|(_, app)| wanted(app));
+            let fresh = |identity: &String| !checked.notified.contains(identity);
+            let apps = checked.apps();
+            let apps = apps.filter(|(_, app)| wanted(app) && fresh(&app.identity()));
             let name = |(scope, app): (Scope, &crate::state::App)| {
                 name_in(&app.name, scope, twice(&checked, &app.id))
             };
             let names: Vec<String> = apps.map(name).collect();
-            let addons = news.iter().filter(|i| i.contains(":runtime/")).count();
+            let addons = news
+                .iter()
+                .filter(|i| i.contains(":runtime/") && fresh(i))
+                .count();
             (names, addons, news)
         };
         self.tell(json!({"kind": "available", "apps": names, "addons": addons, "news": news}));
