@@ -51,6 +51,9 @@ pub struct Outcome {
 
 /// The error of a program that is not installed.
 pub const NO_FLATPAK: &str = "NoFlatpak";
+/// Nothing was heard until the time was up.
+#[cfg(unix)]
+const SILENT: &str = "Silent";
 
 /// Agrees to a plan or not; hears how far it is.
 pub trait Watcher {
@@ -82,8 +85,8 @@ pub trait Console {
     async fn sources(&self, scope: Scope) -> Result<BTreeSet<String>, Error>;
     /// The updates `remote` has, also those Flatpak was told to hold back. Without a version where it is not known.
     async fn offers(&self, scope: Scope, remote: &str) -> Result<Vec<Offer>, Error>;
-    /// Every app the sources have for this console.
-    async fn catalog(&self, scope: Scope) -> Result<Vec<Listed>, Error>;
+    /// Every app `remote` has for this console.
+    async fn catalog(&self, scope: Scope, remote: &str) -> Result<Vec<Listed>, Error>;
     async fn has_masks(&self, scope: Scope) -> Result<bool, Error>;
     /// The ids of the running apps, of both installations.
     async fn running(&self) -> Result<BTreeSet<String>, Error>;
@@ -125,6 +128,8 @@ pub struct System {
     /// Where the console's language is set.
     pub locale: PathBuf,
     pub home: PathBuf,
+    /// Longest wait for an answer that needs no or little network.
+    pub reading: Duration,
     /// Flatpak shows its plan within this time, also with a slow source.
     pub patience: Duration,
     /// Longest silence of a running transaction. Unpacking a large app says nothing for minutes on a slow card.
@@ -141,6 +146,7 @@ impl System {
             system_dir: "/var/lib/flatpak".into(),
             locale: "/etc/locale.conf".into(),
             home,
+            reading: Duration::from_secs(120),
             patience: Duration::from_secs(180),
             silence: Duration::from_secs(600),
             extra: vec![],
@@ -219,15 +225,13 @@ mod run {
     use tokio::process::{Child, Command};
     use tokio::time::{Instant, timeout, timeout_at};
 
-    use super::{Console, NO_FLATPAK, Outcome, Scope, System, Watcher, game_in, online_in};
+    use super::{Console, NO_FLATPAK, Outcome, SILENT, Scope, System, Watcher, game_in, online_in};
     use crate::parse::{
         GARBLED, Installed, Listed, Offer, Prompt, clean, has_foreign_words, parse_catalog,
         parse_list, parse_masks, parse_offers, parse_plan, parse_progress, parse_prompt,
         parse_running, parse_sources, says_nothing_to_do,
     };
 
-    /// Longest wait for an answer that needs no or little network.
-    const READ: Duration = Duration::from_secs(120);
     /// How long a stopped `flatpak` gets to end by itself, and the last of its warnings to come.
     const END: Duration = Duration::from_secs(5);
     /// More than Flatpak ever prints before it asks; a list this long is not taken.
@@ -331,19 +335,31 @@ mod run {
 
         /// A command that only reads; its output.
         async fn read(&self, scope: Scope, args: &[&str]) -> Result<Vec<u8>, Error> {
+            self.read_within(self.reading, scope, args).await
+        }
+
+        async fn read_within(
+            &self,
+            limit: Duration,
+            scope: Scope,
+            args: &[&str],
+        ) -> Result<Vec<u8>, Error> {
             let mut command = self.command(scope)?;
             command.args(args);
             let mut child = command.spawn().map_err(started)?;
             let (out, err) = (child.stdout.take(), child.stderr.take());
             let (printed, errors) = (RefCell::default(), RefCell::default());
-            let ended = timeout(READ, async {
+            let ended = timeout(limit, async {
                 tokio::join!(drain(out, &printed), drain(err, &errors));
                 child.wait().await
             })
             .await;
             let Ok(status) = ended else {
                 stop(&mut child).await;
-                return Err(Error::other(format!("flatpak {} took too long", args[0])));
+                return Err(Error::new(
+                    SILENT,
+                    format!("flatpak {} took too long", args[0]),
+                ));
             };
             if !status?.success() {
                 return Err(Error::other(
@@ -351,6 +367,29 @@ mod run {
                 ));
             }
             Ok(printed.take())
+        }
+
+        /// Brings the local copy of the source's catalogue up to date; whether it worked. The names, descriptions and
+        /// versions of its apps are only there, and neither a plan nor `remote-ls` refreshes it. Also how
+        /// long to wait for the source's next, small answer: one that ran out of time is slow, or says nothing at all.
+        async fn refresh(&self, scope: Scope, remote: &str) -> (bool, Duration) {
+            let place = format!("--{}", scope.as_str());
+            let args = [
+                "update",
+                &place,
+                "--appstream",
+                "--noninteractive",
+                "--",
+                remote,
+            ];
+            let done = self.read(scope, &args).await;
+            let Err(e) = done else {
+                return (true, self.reading);
+            };
+            let why = clean(e.message());
+            warn!("catalogue of {remote} not refreshed: {why}");
+            let slow = e.name() == SILENT;
+            (false, self.reading / if slow { 4 } else { 1 })
         }
 
         /// Runs `args` on a pseudo terminal and answers its questions.
@@ -601,20 +640,7 @@ mod run {
 
         async fn offers(&self, scope: Scope, remote: &str) -> Result<Vec<Offer>, Error> {
             let place = format!("--{}", scope.as_str());
-            // the versions are in the local copy of the source's catalogue, which a plan does not refresh
-            let refresh = [
-                "update",
-                &place,
-                "--appstream",
-                "--noninteractive",
-                "--",
-                remote,
-            ];
-            let refreshed = self.read(scope, &refresh).await;
-            if let Err(e) = &refreshed {
-                let why = clean(e.message());
-                warn!("catalogue of {remote} not refreshed, so no versions: {why}");
-            }
+            let (refreshed, limit) = self.refresh(scope, remote).await;
             let columns = "--columns=ref,version,commit";
             let args = [
                 "remote-ls",
@@ -626,18 +652,28 @@ mod run {
                 "--",
                 remote,
             ];
-            let mut offers = parse_offers(&self.read(scope, &args).await?)?;
-            if refreshed.is_err() {
+            let mut offers = parse_offers(&self.read_within(limit, scope, &args).await?)?;
+            if !refreshed {
                 offers.iter_mut().for_each(|offer| offer.version.clear());
             }
             Ok(offers)
         }
 
-        async fn catalog(&self, scope: Scope) -> Result<Vec<Listed>, Error> {
+        async fn catalog(&self, scope: Scope, remote: &str) -> Result<Vec<Listed>, Error> {
+            // an old copy is better than none
+            let (_, limit) = self.refresh(scope, remote).await;
             let place = format!("--{}", scope.as_str());
             let columns = "--columns=ref,origin,name,description,version,download-size";
-            let args = ["remote-ls", &place, "--app", "--json", columns];
-            parse_catalog(&self.read(scope, &args).await?)
+            let args = [
+                "remote-ls",
+                &place,
+                "--app",
+                "--json",
+                columns,
+                "--",
+                remote,
+            ];
+            parse_catalog(&self.read_within(limit, scope, &args).await?)
         }
 
         async fn has_masks(&self, scope: Scope) -> Result<bool, Error> {
@@ -735,7 +771,7 @@ impl Console for System {
     async fn offers(&self, _scope: Scope, _remote: &str) -> Result<Vec<Offer>, Error> {
         Err(self.elsewhere())
     }
-    async fn catalog(&self, _scope: Scope) -> Result<Vec<Listed>, Error> {
+    async fn catalog(&self, _scope: Scope, _remote: &str) -> Result<Vec<Listed>, Error> {
         Err(self.elsewhere())
     }
     async fn has_masks(&self, _scope: Scope) -> Result<bool, Error> {

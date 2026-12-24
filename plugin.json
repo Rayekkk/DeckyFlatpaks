@@ -8,7 +8,7 @@
   "version": "1.0.0",
   "publish": {
     "tags": [],
-    "description": "Keep Flatpak apps up to date without leaving Gaming Mode.",
+    "description": "Update, install and remove Flatpak apps without leaving Gaming Mode.",
     "image": "https://raw.githubusercontent.com/Rayekkk/DeckyFlatpaks/main/docs/logo.webp"
   },
   "decky_reloaded": {

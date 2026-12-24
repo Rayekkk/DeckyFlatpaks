@@ -6,7 +6,7 @@ const assert = require('node:assert/strict');
 const { harness, all, find, findText, settle } = require('./frontend_harness.cjs');
 
 const NOW = 1_800_000_000;
-const base = { version: '0.1.0', home: '/home/deck', settings: { interval: 24, notify: true, auto: false }, apps: [], addons: [],
+const base = { version: '1.0.0', home: '/home/deck', settings: { interval: 24, notify: true, auto: false }, apps: [], addons: [],
   installed: [], held_addons: [], unreachable: [], problems: [], error: '', checked_at: NOW - 300, tried_at: NOW - 300, now: NOW, job: null, results: [], unused: null };
 const app = (name, over = {}) => ({ key: `system:app/io.x.${name}/x86_64/stable`, scope: 'system', both: false,
   name, version: '1.0', new_version: '1.1', size: 5_000_000, permissions: [], replaced: '', held: false, skipped: false, ...over });
@@ -494,4 +494,45 @@ test('without what Steam needs for it there is no button', async () => {
   p.enter('One');
   await settle();
   assert.ok(!p.text().includes('Add to Steam') && p.text().includes('Uninstall'));
+});
+
+test('the place chosen for a new app outlives the menu it is chosen in', async () => {
+  const p = await searched();
+  p.enter('Paint');
+  await settle();
+  const select = () => all(p.panel()).find(n => n.props?.rgOptions);
+  const gone = select();
+  gone.props.onMenuWillOpen(() => {});
+  p.h.remount(p.plugin.content.props);  // Steam hides the panel under the menu
+  gone.props.onChange({ data: 1 });
+  await settle();
+  p.panel();
+  await settle();
+  assert.equal(select().props.selectedOption, 1);
+  assert.deepEqual(p.sent('look_at').at(-1), [paint.places[1].key, 'lab']);
+});
+
+test('an app that was not installed is looked at again', async () => {
+  const p = await searched();
+  p.enter('Paint');
+  await settle();
+  await p.press('Install');
+  await p.now({ job: job({ kind: 'install', key: paint.places[0].key, name: 'Paint', total: 1 }) });
+  assert.equal(p.sent('look_at').length, 1);
+  await p.now({ results: [{ kind: 'install', key: paint.places[0].key, name: 'Paint', ok: false, partial: false, error: 'It asks for more.', restart: false }] });
+  await settle();
+  assert.equal(p.sent('look_at').length, 2);
+  await p.now(p.answers.state);
+  assert.ok(p.text().includes('It asks for more.') && p.text().includes('network, file access: home'));
+});
+
+test('a result that is installed twice opens one copy by name and stays with it', async () => {
+  const copies = paint.places.map(({ key, scope }) => known('Paint', { key, scope, both: true }));
+  const p = await searched();
+  await p.now({ installed: copies });
+  p.enter('Paint');
+  await p.press('Uninstall');
+  assert.ok(JSON.stringify(p.h.modal).includes('Uninstall Paint (system)?'));
+  const after = await p.now({ installed: [{ ...copies[1], both: false }] });
+  assert.ok(after.includes('Not installed any more') && !after.includes('"Uninstall"'));
 });

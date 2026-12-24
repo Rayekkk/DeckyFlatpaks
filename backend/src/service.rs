@@ -33,6 +33,8 @@ const TICK: Duration = Duration::from_secs(300);
 const HOUR: i64 = 3600;
 /// Opening the panel checks again when the last check is older.
 const FRESH: i64 = 600;
+/// The same for a catalogue without a source that did not answer: it may take two minutes to find that out.
+const FRESH_PART: i64 = 60;
 /// More results of a search than this are only counted.
 const MOST_FOUND: usize = 40;
 
@@ -68,6 +70,20 @@ pub struct Job {
     /// Of the current item; none before its download starts.
     pub percent: Option<u8>,
     pub stopping: bool,
+}
+
+impl Job {
+    fn new(kind: Kind) -> Self {
+        Self {
+            kind,
+            key: String::new(),
+            name: String::new(),
+            index: 0,
+            total: 0,
+            percent: None,
+            stopping: false,
+        }
+    }
 }
 
 /// How an item of the last run ended.
@@ -111,6 +127,8 @@ pub struct Service<C> {
     results: RefCell<Vec<Done>>,
     unused: RefCell<Option<Vec<Unused>>>,
     catalog: RefCell<Option<Catalog>>,
+    /// Key of an app: its name, as in the last results. The panel keeps those longer than the catalogue is kept.
+    offered: RefCell<BTreeMap<String, String>>,
     /// For the panel's side, which may not be loaded yet.
     notices: RefCell<Vec<Value>>,
     /// Updates that ended either way or were stopped: not started by the plugin again before its next
@@ -269,6 +287,7 @@ impl<C: Console + 'static> Service<C> {
             results: RefCell::default(),
             unused: RefCell::default(),
             catalog: RefCell::default(),
+            offered: RefCell::default(),
             notices: RefCell::default(),
             tried: RefCell::default(),
             fresh: Cell::new(false),
@@ -376,7 +395,8 @@ impl<C: Console + 'static> Service<C> {
             .apps()
             .map(|(scope, app)| {
                 json!({
-                    "key": app.key, "scope": scope, "both": twice(&app.id), "name": app.name,
+                    "key": app.key, "scope": scope, "both": twice(&app.id),
+                    "name": branched(checked.found(scope), &app.key, &app.id, &app.name),
                     "version": app.version, "new_version": app.new_version, "size": app.size,
                     "permissions": app.permissions, "replaced": app.replaced, "held": app.held,
                     "skipped": skipped(&app.key),
@@ -403,7 +423,8 @@ impl<C: Console + 'static> Service<C> {
         }
         for (scope, found) in &all {
             for app in &found.installed {
-                let known = json!({"key": app.key, "name": app.name, "scope": scope, "both": twice(&app.id),
+                let name = branched(found, &app.key, &app.id, &app.name);
+                let known = json!({"key": app.key, "name": name, "scope": scope, "both": twice(&app.id),
                     "skipped": skipped(&app.key), "installed": true, "version": app.version, "size": app.size});
                 installed.insert(&app.key, known);
             }
@@ -420,7 +441,10 @@ impl<C: Console + 'static> Service<C> {
             .into_iter()
             .flat_map(|scope| lost(scope).map(move |i| (scope, i)));
         let unreachable: Vec<Value> = unreachable
-            .map(|(scope, i)| json!({"key": i.key, "name": name_in(&i.name, scope, both(i)), "source": i.origin}))
+            .map(|(scope, i)| {
+                let name = branched(checked.found(scope), &i.key, &i.id, &i.name);
+                json!({"key": i.key, "name": name_in(&name, scope, both(i)), "source": i.origin})
+            })
             .collect();
         let held: Vec<&String> = all.iter().flat_map(|(_, f)| &f.held).collect();
         json!({
@@ -452,15 +476,7 @@ impl<C: Console + 'static> Service<C> {
         if job.is_some() {
             return Err(Error::refusal(BUSY));
         }
-        *job = Some(Job {
-            kind,
-            key: String::new(),
-            name: String::new(),
-            index: 0,
-            total: 0,
-            percent: None,
-            stopping: false,
-        });
+        *job = Some(Job::new(kind));
         drop(job);
         emit("changed", vec![]);
         Ok(Running(self))
@@ -553,9 +569,9 @@ impl<C: Console + 'static> Service<C> {
             (whole.plan, whole.errors)
         } else {
             let (plan, errors, failed) = self.check_apart(scope, &installed, whole).await?;
-            for (name, id, why) in failed {
+            for (name, key, why) in failed {
                 problems.push(format!("{name} could not be checked. {why}"));
-                broken.push(id);
+                broken.push(key);
             }
             (plan, errors)
         };
@@ -609,7 +625,7 @@ impl<C: Console + 'static> Service<C> {
         }
         let mut found = assemble(scope, &installed, &plan, &offers, masks, &unchecked);
         // its translations alone may have an update, which would only fail with the app
-        found.apps.retain(|app| !broken.contains(&app.id));
+        found.apps.retain(|app| !broken.contains(&app.key));
         found.problems.extend(problems);
         let mut lost = unreachable(scope, &installed, &working, &plan);
         lost.retain(|lost| !found.apps.iter().any(|app| app.key == lost.key));
@@ -619,7 +635,7 @@ impl<C: Console + 'static> Service<C> {
     }
 
     /// One app Flatpak cannot plan for (its runtime is offered nowhere) stops the whole plan: asks for each app alone.
-    /// Also gives the name, the id and the reason of each that failed.
+    /// Also gives the name, the key and the reason of each that failed.
     async fn check_apart(
         &self,
         scope: Scope,
@@ -651,8 +667,13 @@ impl<C: Console + 'static> Service<C> {
                 plans.push(outcome.plan);
                 errors.push_str(&outcome.errors);
             } else {
-                let (name, id) = app.map_or(("Add-ons", ""), |app| (&app.name, &app.id));
-                failed.push((name.into(), id.into(), explain(&outcome.errors)));
+                let (name, key) = app.map_or(("Add-ons".into(), String::new()), |app| {
+                    let full_ref = app.full_ref();
+                    let same = installed.iter().filter(|i| i.app && i.id == app.id);
+                    let name = with_branch(&app.name, &full_ref, same.count() > 1);
+                    (name, app_key(scope, &full_ref))
+                });
+                failed.push((name, key, explain(&outcome.errors)));
             }
         }
         if plans.is_empty() {
@@ -719,7 +740,7 @@ impl<C: Console + 'static> Service<C> {
         checked
             .apps()
             .find(|(_, app)| app.key == key)
-            .map(|(scope, app)| name_in(&app.name, scope, twice(&checked, &app.id)))
+            .map(|(scope, app)| full_name(&checked, scope, &app.key, &app.id, &app.name))
     }
 
     /// What tells this update from a later one of the same entry; add-ons have one each.
@@ -1038,7 +1059,10 @@ impl<C: Console + 'static> Service<C> {
 
     /// Reads the catalogue unless it was read a moment ago.
     async fn read_catalog(&self) -> Result<(), Error> {
-        let old = |catalog: &Catalog| self.passed(catalog.at, FRESH) || !catalog.problem.is_empty();
+        let old = |catalog: &Catalog| {
+            let whole = catalog.problem.is_empty();
+            self.passed(catalog.at, if whole { FRESH } else { FRESH_PART })
+        };
         if self.catalog.borrow().as_ref().is_some_and(|c| !old(c)) {
             return Ok(());
         }
@@ -1051,14 +1075,27 @@ impl<C: Console + 'static> Service<C> {
             if !self.console.exists(scope) {
                 continue;
             }
-            match self.console.catalog(scope).await {
-                Ok(listed) => apps.extend(listed.into_iter().map(|app| (scope, app))),
-                Err(e) => failed.push(told(e)),
+            let sources = match self.console.sources(scope).await {
+                Ok(sources) => sources,
+                Err(e) => {
+                    failed.push((format!("the {} sources", scope.as_str()), told(e)));
+                    continue;
+                }
+            };
+            // each alone: Flatpak gives nothing at all when one of several does not answer
+            for source in sources.into_iter().filter(|source| is_source(source)) {
+                match self.console.catalog(scope, &source).await {
+                    Ok(listed) => apps.extend(listed.into_iter().map(|app| (scope, app))),
+                    Err(e) => failed.push((source, told(e))),
+                }
             }
         }
+        // the same one may be in both installations
+        let silent: BTreeSet<&str> = failed.iter().map(|(source, _)| source.as_str()).collect();
+        let silent = silent.into_iter().collect::<Vec<_>>().join(", ");
         let problem = match failed.pop() {
-            Some(e) if apps.is_empty() => return Err(e),
-            Some(e) => format!("Some sources were not searched. {}", e.message()),
+            Some((_, e)) if apps.is_empty() => return Err(e),
+            Some((_, e)) => format!("Not searched: {silent}. {}", e.message()),
             None if apps.is_empty() => "Flatpak has no source with apps on this console.".into(),
             None => String::new(),
         };
@@ -1101,13 +1138,25 @@ impl<C: Console + 'static> Service<C> {
                 .3
                 .push(place);
         }
+        let mut branches: BTreeMap<&str, usize> = BTreeMap::new();
+        for full_ref in found.keys() {
+            *branches.entry(id_of(full_ref)).or_default() += 1;
+        }
         let mut found: Vec<_> = found.into_values().collect();
         found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        let mut offered = BTreeMap::new();
         let items = found.iter().take(MOST_FOUND).map(|(_, _, app, places)| {
-            json!({"ref": app.full_ref, "name": app.name, "description": app.description,
+            let several = branches[id_of(&app.full_ref)] > 1;
+            let name = with_branch(&app.name, &app.full_ref, several);
+            for key in places.iter().filter_map(|place| place["key"].as_str()) {
+                offered.insert(key.to_owned(), name.clone());
+            }
+            json!({"ref": app.full_ref, "name": name, "description": app.description,
                 "version": app.version, "size": app.size, "places": places})
         });
-        json!({"items": items.collect::<Vec<_>>(), "more": found.len().saturating_sub(MOST_FOUND), "problem": problem})
+        let items: Vec<Value> = items.collect();
+        *self.offered.borrow_mut() = offered;
+        json!({"items": items, "more": found.len().saturating_sub(MOST_FOUND), "problem": problem})
     }
 
     /// The parts of an app's key, once it is sure that it can be installed from `source`.
@@ -1247,6 +1296,7 @@ impl<C: Console + 'static> Service<C> {
             warn!("{} of {key}: {}", json!(kind), first_line(e));
         }
         let partial = matches!(ended, Ok(Some(_)));
+        let changed = ended.is_ok();
         let done = Done {
             kind,
             key,
@@ -1258,6 +1308,12 @@ impl<C: Console + 'static> Service<C> {
         };
         self.results.borrow_mut().push(done);
         self.tell_results(kind, false);
+        // Its runtime may have been updated with it, and what was said of an app that is gone is over.
+        if changed && self.console.online() {
+            self.change_job(|job| *job = Job::new(Kind::Check));
+            emit("changed", vec![]);
+            self.check_all().await;
+        }
     }
 
     // ---- in the background ----
@@ -1369,7 +1425,7 @@ impl<C: Console + 'static> Service<C> {
             let apps = checked.apps();
             let apps = apps.filter(|(_, app)| wanted(app) && fresh(&app.identity()));
             let name = |(scope, app): (Scope, &crate::state::App)| {
-                name_in(&app.name, scope, twice(&checked, &app.id))
+                full_name(&checked, scope, &app.key, &app.id, &app.name)
             };
             let names: Vec<String> = apps.map(name).collect();
             let addons = news
@@ -1571,12 +1627,7 @@ impl<C: Console + 'static> Service<C> {
         self: Rc<Self>,
         (key, source, accepted): (String, String, Vec<String>),
     ) -> Result<Value, Error> {
-        let name = {
-            let catalog = self.catalog.borrow();
-            let mut apps = catalog.iter().flat_map(|catalog| &catalog.apps);
-            let app = apps.find(|(scope, app)| app_key(*scope, &app.full_ref) == key);
-            app.map(|(_, app)| app.name.clone())
-        };
+        let name = self.offered.borrow().get(&key).cloned();
         let id = parse_key(&key).map_or("", |(_, full_ref)| id_of(full_ref));
         let name = name.unwrap_or_else(|| id.to_owned());
         self.clone().spawn(Kind::Install, move |me| async move {
@@ -1597,7 +1648,7 @@ impl<C: Console + 'static> Service<C> {
                     .map(move |i| (scope, i))
             });
             let app = known.find(|(_, app)| app.key == key);
-            app.map(|(scope, app)| name_in(&app.name, scope, twice(&checked, &app.id)))
+            app.map(|(scope, app)| full_name(&checked, scope, &app.key, &app.id, &app.name))
         };
         let name = name.ok_or_else(|| Error::refusal("It is not installed any more."))?;
         self.clone().spawn(Kind::Uninstall, move |me| async move {
@@ -1686,6 +1737,24 @@ fn name_in(name: &str, scope: Scope, twice: bool) -> String {
         true => format!("{name} ({})", scope.as_str()),
         false => name.to_owned(),
     }
+}
+
+/// Two branches of one app in one installation are two entries as well.
+fn branched(found: &Found, key: &str, id: &str, name: &str) -> String {
+    let mut others = found.installed.iter();
+    with_branch(name, key, others.any(|i| i.id == id && i.key != key))
+}
+
+fn with_branch(name: &str, full_ref: &str, several: bool) -> String {
+    match full_ref.rsplit('/').next().filter(|_| several) {
+        Some(branch) => format!("{name} ({branch})"),
+        None => name.to_owned(),
+    }
+}
+
+fn full_name(checked: &Checked, scope: Scope, key: &str, id: &str, name: &str) -> String {
+    let name = branched(checked.found(scope), key, id, name);
+    name_in(&name, scope, twice(checked, id))
 }
 
 /// The id in `app/<id>/<arch>/<branch>`.

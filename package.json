@@ -5,7 +5,7 @@
     "type": "git",
     "url": "git+https://github.com/Rayekkk/DeckyFlatpaks.git"
   },
-  "description": "Keep Flatpak apps up to date without leaving Gaming Mode.",
+  "description": "Update, install and remove Flatpak apps without leaving Gaming Mode.",
   "author": "Rayek",
   "license": "GPL-3.0-or-later",
   "type": "module",

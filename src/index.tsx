@@ -6,7 +6,7 @@ import { AboutPage, UpdateBanner, UpdateChannel, UpdateCheck, UpdateController, 
 import { ActionButton, colors, confirmAction, Icon, infoRow, notify, PageHeader, PageShell, SectionLink, Select, statusPlaceholder, Switch, useKeptState } from "@rayek/deckykit/frontend/ui";
 import { FC, ReactNode, useEffect, useRef, useState } from "react";
 import { addShortcut, canAdd, shortcuts } from "./steam";
-import { App, NAME, State, Store, View } from "./store";
+import { App, Listed, NAME, Offer, State, Store, View } from "./store";
 import { addonItems, appLine, appName, change, INTERVALS, jobLine, names, ready, RUNS, size, status, total, trouble, unreachable, upTo } from "./text";
 
 declare const __PLUGIN_VERSION__: string;  // plugin.json's version, put in place by rollup.config.js
@@ -15,7 +15,7 @@ const checkUpdates = callable<[channel?: UpdateChannel], UpdateCheck>("updates_c
 const downloadUpdate = callable<[version: string, channel?: UpdateChannel], UpdateDownload>("updates_download");
 
 type Page = { at: "main" | "addons" | "settings" | "skipped" | "unused" | "about" | "apps" | "search" }
-  | { at: "app"; key: string; name: string; from: "main" | "apps" } | { at: "offer"; ref: string; name: string };
+  | { at: "app"; key: string; name: string; from: "main" | "apps" | "search" } | { at: "offer"; ref: string; name: string };
 type Props = { store: Store; view: View; state: State };
 
 const warn = (text: string) => <span style={{ color: colors.warning }}>{text}</span>;
@@ -174,7 +174,7 @@ const AppPage: FC<Props & { page: { key: string; name: string } }> = ({ store, v
         description={described("Left out of Update all, automatic updates, and notifications.", view.refused[page.key])} />
     </PanelSectionRow>}
     {known?.installed && !mine && <>
-      <SteamRow app={{ key: page.key, name: known.name }} />
+      <SteamRow app={{ key: page.key, name: appName(known) }} />
       <PanelSectionRow>
         <ActionButton disabled={!!state.job} onClick={remove}
           description={described(known.size ? `Takes ${size(known.size)}` : undefined, view.refused.uninstall)}>Uninstall</ActionButton>
@@ -196,7 +196,12 @@ const AppsPage: FC<Props & { left: string; open(page: Page): void }> = ({ state,
 const SearchPage: FC<Props & { left: string; open(page: Page): void }> = ({ store, view, state, left, open }) => {
   const visible = useQuickAccessVisible();
   const { text, busy, found } = view.search;
-  const has = (key: string) => state.installed.some(app => app.installed && app.key === key);
+  const own = (app: Listed) => state.installed.find(known => known.installed && app.places.some(place => place.key === known.key));
+  // the page of an installed app stays with that copy, also once it is removed
+  const next = (app: Listed): Page => {
+    const known = own(app);
+    return known ? { at: "app", key: known.key, name: appName(known), from: "search" } : { at: "offer", ref: app.ref, name: app.name };
+  };
   return <>
     <PanelSection>
       <PanelSectionRow>
@@ -212,8 +217,8 @@ const SearchPage: FC<Props & { left: string; open(page: Page): void }> = ({ stor
       {found.problem && infoRow(warn("Not everything was searched"), found.problem)}
       {!found.items.length && !found.problem && infoRow("Nothing found", "Try another word. App descriptions are in English.")}
       {found.items.map(app => <SectionLink key={app.ref} title={app.name} focus={left === app.ref && visible}
-        description={[app.places.some(place => has(place.key)) && "Installed", app.description].filter(Boolean).join(" · ")}
-        onOpen={() => open({ at: "offer", ref: app.ref, name: app.name })} />)}
+        description={[own(app) && "Installed", app.description].filter(Boolean).join(" · ")}
+        onOpen={() => open(next(app))} />)}
       {!!found.more && infoRow(`${found.more} more`, "Add a word to narrow the search.")}
     </PanelSection>}
   </>;
@@ -221,10 +226,10 @@ const SearchPage: FC<Props & { left: string; open(page: Page): void }> = ({ stor
 
 /** An app that may be installed: nothing is, before what it asks for was on the screen. */
 const OfferPage: FC<Props & { page: { ref: string; name: string } }> = ({ store, view, state, page }) => {
-  const [at, setAt] = useState(0);
+  const [at, setAt] = useKeptState(`place ${page.ref}`, 0);  // its menu closes the panel
   const asked = useRef("");  // the place that was asked about in this visit
   const app = view.search.found?.items.find(item => item.ref === page.ref);
-  const here = app?.places.find(p => state.installed.some(known => known.installed && known.key === p.key));
+  const here = state.installed.find(known => known.installed && app?.places.some(p => p.key === known.key));
   const place = app?.places[at], running = !!state.job;
   const id = place ? `${place.key} ${place.source}` : "";
   useEffect(() => {
@@ -232,11 +237,16 @@ const OfferPage: FC<Props & { page: { ref: string; name: string } }> = ({ store,
     asked.current = id;
     void store.lookAt(place);
   }, [id, running, !here]);
-  if (here) return <AppPage store={store} view={view} state={state} page={{ key: here.key, name: page.name }} />;
+  if (here) return <AppPage store={store} view={view} state={state} page={{ key: here.key, name: appName(here) }} />;
   if (!app || !place) return <PanelSection>{infoRow("Not known any more", "Go back and search again.")}</PanelSection>;
   const offer = view.offer?.key === place.key && view.offer.source === place.source ? view.offer : null;
   const failed = state.results.find(r => r.key === place.key && !r.ok), refused = view.refused.offer;
   const again = () => void store.lookAt(place);
+  // if it is not installed after all, what it asks for is read again: that may be the reason
+  const install = (shown: Offer) => {
+    asked.current = "";
+    void store.install(shown);
+  };
   return <PanelSection>
     {infoRow([app.name, app.version].filter(Boolean).join(" "), app.description)}
     {app.places.length > 1 && !running && <PanelSectionRow>
@@ -252,7 +262,7 @@ const OfferPage: FC<Props & { page: { ref: string; name: string } }> = ({ store,
         {infoRow("Source", `${offer.source} · ${app.ref.split("/")[1]}`)}
       </>}
       <PanelSectionRow>
-        {offer ? <ActionButton onClick={() => void store.install(offer)}>Install</ActionButton>
+        {offer ? <ActionButton onClick={() => install(offer)}>Install</ActionButton>
           : <ActionButton disabled={!refused} onClick={again}>{refused ? "Try again" : "Reading what it needs…"}</ActionButton>}
       </PanelSectionRow>
     </>}
@@ -370,10 +380,11 @@ const Content: FC<{ store: Store; updates: UpdateController }> = ({ store, updat
     {error && <PanelSection>{infoRow(warn("The panel could not be refreshed"), error)}</PanelSection>}
     <Main {...props} left={left} open={setPage} />
   </>;
-  const parent = page.at === "skipped" ? "settings" : page.at === "offer" ? "search" : page.at === "app" ? page.from ?? "main" : "main";
+  const parent = page.at === "skipped" ? "settings" : page.at === "offer" ? "search" : page.at === "app" ? page.from : "main";
   const nested = { left, open: (next: Page) => { setLeft(""); setPage(next); } };
   const close = () => {
-    setLeft(page.at === "app" ? page.key : page.at === "offer" ? page.ref : page.at);
+    // a result is one row for all installations
+    setLeft(page.at === "app" ? page.from === "search" ? page.key.slice(page.key.indexOf(":") + 1) : page.key : page.at === "offer" ? page.ref : page.at);
     setPage({ at: parent });
   };
   // a row of this page takes the D-pad back, if it is still there

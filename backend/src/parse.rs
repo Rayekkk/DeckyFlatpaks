@@ -530,6 +530,7 @@ pub fn explain(errors: &str) -> String {
         "While pulling",
         "Timeout was reached",
         "Timed out",
+        "took too long", // this program's own words
     ]) {
         return "The download failed. Check the internet connection and try again.".into();
     }

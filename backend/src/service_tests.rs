@@ -53,8 +53,8 @@ struct Fake {
     shop: RefCell<Vec<(Scope, Listed)>>,
     asks: RefCell<Vec<String>>,
     read: Cell<u32>,
-    /// The installation whose catalogue cannot be read.
-    closed: Cell<Option<Scope>>,
+    /// The sources that do not answer, and in which installation.
+    closed: RefCell<Vec<(Scope, &'static str)>>,
     /// One more row in the plan of an installation or a removal.
     extra: RefCell<Option<Step>>,
     /// Why neither of them works.
@@ -134,13 +134,15 @@ impl Console for Rc<Fake> {
             })
             .collect())
     }
-    async fn catalog(&self, scope: Scope) -> Result<Vec<Listed>, Error> {
+    async fn catalog(&self, scope: Scope, remote: &str) -> Result<Vec<Listed>, Error> {
         self.read.set(self.read.get() + 1);
-        if self.closed.get() == Some(scope) {
+        if self.closed.borrow().contains(&(scope, remote)) {
             return Err(Error::other("error: Could not connect"));
         }
         let shop = self.shop.borrow();
-        let mine = shop.iter().filter(|(s, _)| *s == scope);
+        let mine = shop
+            .iter()
+            .filter(|(s, app)| *s == scope && app.source == remote);
         Ok(mine.map(|(_, app)| app.clone()).collect())
     }
     async fn install(
@@ -1611,18 +1613,23 @@ fn too_many_results_are_counted() {
 #[test]
 fn a_catalogue_that_is_not_whole_says_so_and_is_read_again() {
     let t = shop("closed");
-    t.fake.closed.set(Some(Scope::User));
+    *t.fake.closed.borrow_mut() = vec![(Scope::User, "lab")];
     let found = t.search("paint").unwrap();
     assert_eq!(found["items"].as_array().unwrap().len(), 3);
     let problem = found["problem"].as_str().unwrap();
-    assert!(problem.contains("not searched") && problem.contains("internet connection"));
-    t.fake.closed.set(None);
+    assert!(problem.starts_with("Not searched: lab. ") && problem.contains("internet connection"));
+    t.fake.closed.borrow_mut().clear();
+    let read = t.fake.read.get();
+    assert_ne!(t.search("paint").unwrap()["problem"], ""); // the next word is not kept waiting
+    assert_eq!(t.fake.read.get(), read);
+    t.fake.now.set(t.fake.now.get() + FRESH_PART);
     assert_eq!(t.search("paint").unwrap()["problem"], "");
     // nothing at all is no "nothing found"
     let t = Test::new("empty");
     let problem = t.search("paint").unwrap()["problem"].clone();
     assert!(problem.as_str().unwrap().contains("no source"));
     t.fake.missing.set(true);
+    t.later(1);
     assert_eq!(t.search("paint").unwrap_err().message(), MISSING);
 }
 
@@ -1749,4 +1756,118 @@ fn an_app_removed_elsewhere_leaves_the_list() {
     );
     assert!(!t.names("installed").contains(&"One".into()));
     assert_eq!(t.names("apps"), ["Two"]);
+}
+
+#[test]
+fn a_source_that_does_not_answer_hides_no_other_one() {
+    let t = shop("one-closed");
+    let mut beta = a_ref(true, "io.x.Beta", false);
+    beta.installed.origin = "beta".into();
+    t.fake.refs.borrow_mut().push((Scope::System, beta));
+    *t.fake.closed.borrow_mut() = vec![(Scope::System, "beta")];
+    let found = t.search("editor").unwrap();
+    assert_eq!(found["items"][0]["name"], "Paint");
+    let problem = found["problem"].as_str().unwrap();
+    assert!(problem.starts_with("Not searched: beta. "), "{problem}");
+    // each is named once, also when it is in both installations
+    let mut more = a_ref(true, "io.x.Gamma", false);
+    more.installed.origin = "gamma".into();
+    t.fake.refs.borrow_mut().push((Scope::System, more));
+    *t.fake.closed.borrow_mut() = Scope::ALL
+        .into_iter()
+        .flat_map(|scope| [(scope, "beta"), (scope, "gamma")])
+        .collect();
+    t.fake.now.set(t.fake.now.get() + FRESH_PART);
+    let problem = t.search("editor").unwrap()["problem"].clone();
+    let problem = problem.as_str().unwrap();
+    assert!(
+        problem.starts_with("Not searched: beta, gamma. "),
+        "{problem}"
+    );
+}
+
+#[test]
+fn branches_of_one_app_are_told_apart() {
+    let t = shop("branches");
+    let mut old = listed("Paint", "A photo editor");
+    old.full_ref = format!("app/io.x.Paint/{ARCH}/old");
+    t.fake.shop.borrow_mut().push((Scope::System, old));
+    assert_eq!(t.found("editor"), ["Paint (old)", "Paint (stable)"]);
+    let done = t.install(&key("io.x.Paint"), &[]);
+    assert_eq!(done["name"], "Paint (stable)");
+    // alone it needs no more than its name
+    assert!(t.names("installed").contains(&"Paint".into()));
+    let mut beta = a_ref(true, "io.x.One", true);
+    beta.installed.branch = "beta".into();
+    t.fake.refs.borrow_mut().push((Scope::System, beta));
+    t.check();
+    for list in ["installed", "apps"] {
+        let names = t.names(list);
+        for name in ["One (beta)", "One (stable)", "Two"] {
+            assert!(names.contains(&name.into()), "{list}: {names:?}");
+        }
+    }
+    let done = t.uninstall(&key("io.x.One"));
+    assert_eq!(
+        (&done["ok"], &done["name"]),
+        (&json!(true), &json!("One (stable)"))
+    );
+}
+
+#[test]
+fn an_app_from_old_results_keeps_its_name() {
+    let t = shop("old-results");
+    t.found("paint");
+    t.later(1);
+    t.tick();
+    assert!(t.service.catalog.borrow().is_none());
+    assert_eq!(t.install(&key("io.x.Paint"), &[])["name"], "Paint");
+}
+
+#[test]
+fn what_is_said_of_the_rest_is_new_after_an_installation_and_a_removal() {
+    let t = shop("after");
+    t.check();
+    assert_eq!(t.state()["addons"][0]["items"][0]["name"], "Mesa");
+    // Flatpak updates the runtime of a new app with it
+    t.fake.with("io.x.Mesa", |r| {
+        r.installed.commit = "new".into();
+        r.offer = None;
+    });
+    assert_eq!(t.install(&key("io.x.Paint"), &[])["ok"], true);
+    assert_eq!(t.state()["addons"], json!([]));
+    t.fake.with("io.x.One", |r| r.broken = true);
+    t.check();
+    assert!(t.state()["problems"][0].as_str().unwrap().contains("One"));
+    assert_eq!(t.uninstall(&key("io.x.One"))["ok"], true);
+    assert_eq!(t.state()["problems"], json!([]));
+    // without a network a removal is no reason to say that nothing could be checked
+    t.fake.offline.set(true);
+    let looks = t.fake.looks.get();
+    assert_eq!(t.uninstall(&key("io.x.Two"))["ok"], true);
+    assert_eq!(t.fake.looks.get(), looks);
+}
+
+#[test]
+fn a_branch_that_cannot_be_checked_hides_no_other_one() {
+    let t = Test::new("broken-branch");
+    let mut beta = a_ref(true, "io.x.One", true);
+    beta.installed.branch = "beta".into();
+    beta.broken = true;
+    t.fake.refs.borrow_mut().push((Scope::System, beta));
+    t.check();
+    assert_eq!(t.names("apps"), ["One (stable)", "Two"]);
+    let problem = t.state()["problems"][0].clone();
+    let problem = problem.as_str().unwrap();
+    assert!(problem.starts_with("One (beta) could not"), "{problem}");
+    // nor is it called by the same name when its source is gone
+    {
+        let mut refs = t.fake.refs.borrow_mut();
+        let beta = &mut refs.last_mut().unwrap().1;
+        beta.broken = false;
+        beta.installed.origin = "gone".into();
+    }
+    t.fake.dead_sources.borrow_mut().insert("gone".into());
+    t.check();
+    assert_eq!(t.names("unreachable"), ["One (beta)"]);
 }

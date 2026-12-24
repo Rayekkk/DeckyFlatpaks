@@ -325,11 +325,32 @@ echo '[{{"ref":"app/io.x.One/x86_64/stable","version":"2","commit":"new"}}]'"#,
     #[test]
     fn the_catalogue_has_only_apps() {
         let folder = Folder::new("shop");
-        let script = r#"[ "$*" = "remote-ls --user --app --json --columns=ref,origin,name,description,version,download-size" ] || exit 1
+        // names are only in the local copy of the catalogue; without it the ids are still found
+        let script = r#"[ "$*" = "update --user --appstream --noninteractive -- lab" ] && exec touch "$0.fresh"
+[ "$*" = "remote-ls --user --app --json --columns=ref,origin,name,description,version,download-size -- lab" ] && [ -e "$0.fresh" ] || exit 1
 echo '[{"ref":"app/io.x.One/x86_64/stable","origin":"lab","name":"One","description":"d","version":"1","download_size":"2 kB"}]'"#;
-        let apps = block_on(console(&folder, script).catalog(Scope::User)).unwrap();
+        let apps = block_on(console(&folder, script).catalog(Scope::User, "lab")).unwrap();
         assert_eq!((apps[0].name.as_str(), apps[0].size), ("One", 2000));
-        assert!(block_on(console(&folder, "exit 1").catalog(Scope::User)).is_err());
+        assert!(block_on(console(&folder, "exit 1").catalog(Scope::User, "lab")).is_err());
+        let mut silent = console(&folder, "exec sleep 20");
+        silent.reading = Duration::from_millis(300);
+        let e = block_on(silent.catalog(Scope::User, "lab")).unwrap_err();
+        assert!(crate::parse::explain(e.message()).contains("internet connection"));
+    }
+
+    #[test]
+    fn a_source_too_slow_for_its_catalogue_still_says_what_it_has() {
+        let folder = Folder::new("slow");
+        let script = r#"[ "$1" = update ] && exec sleep 20
+echo '[{"ref":"app/io.x.One/x86_64/stable","origin":"lab","version":"2","commit":"new"}]'"#;
+        let mut slow = console(&folder, script);
+        slow.reading = Duration::from_secs(2);
+        let offers = block_on(slow.offers(Scope::User, "lab")).unwrap();
+        assert_eq!(
+            (offers[0].commit.as_str(), offers[0].version.as_str()),
+            ("new", "")
+        );
+        assert_eq!(block_on(slow.catalog(Scope::User, "lab")).unwrap().len(), 1);
     }
 
     #[test]
