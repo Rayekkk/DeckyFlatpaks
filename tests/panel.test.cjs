@@ -63,6 +63,16 @@ test('a backend that does not answer leaves a way to update the plugin', async (
   assert.ok(p.text().includes('Version') || p.text().includes('version'));
 });
 
+test('a panel that cannot be refreshed says so and keeps what it had', async () => {
+  let gone = false;
+  const p = await open({}, { get_state: () => { if (gone) throw new Error('gone'); return ok(); } });
+  gone = true;
+  p.h.emit('changed');
+  await settle();
+  const text = p.text();
+  assert.ok(text.includes('The panel could not be refreshed') && text.includes('Everything is up to date') && !text.includes('Not up to date'));
+});
+
 test('no network is never shown as up to date', async () => {
   const p = await open({ error: 'No answer from flathub. Check the internet connection.', checked_at: NOW - 7200, apps: [app('One')] });
   const text = p.text();

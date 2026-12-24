@@ -246,7 +246,7 @@ const Content: FC<{ store: Store; updates: UpdateController }> = ({ store, updat
   const props = { store, view, state };
   if (page.at === "main") return <>
     <UpdateBanner controller={updates} onOpen={() => setPage({ at: "about" })} />
-    {error && <PanelSection>{infoRow(warn("Not up to date"), error)}</PanelSection>}
+    {error && <PanelSection>{infoRow(warn("The panel could not be refreshed"), error)}</PanelSection>}
     <Main {...props} left={left} open={setPage} />
   </>;
   const close = () => {
