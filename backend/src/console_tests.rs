@@ -51,6 +51,10 @@ fn a_default_route_is_a_way_out() {
     proc.write("net/route", &format!("{head}{lan}"));
     proc.write("net/ipv6_route", own);
     assert!(!online_in(&proc.0));
+    // half of all addresses
+    let half = "tun0\t00000000\t0101A8C0\t0003\t0\t0\t0\t00000080\t0\t0\t0\n";
+    proc.write("net/route", &format!("{head}{half}{lan}"));
+    assert!(!online_in(&proc.0));
     proc.write("net/ipv6_route", &own.replace("lo", "wlan0"));
     assert!(online_in(&proc.0));
     proc.write("net/ipv6_route", own);
@@ -124,13 +128,79 @@ printf 'Updating 1/1\342'; sleep 0.1; printf '\200\246 50%%\nUpdating 1/1… 100
     }
 
     #[test]
+    fn a_second_plan_is_not_agreed_to() {
+        let folder = Folder::new("second");
+        let plan = r"printf ' 1.\t \tio.x.One\tstable\tu\tlab\t1 MB\n\nProceed with these changes to the user installation? [Y/n]: '";
+        let script = format!(
+            "{plan}; read a; {plan}; read b; echo \"$a $b\" > '{}/answers'; [ \"$b\" = y ]",
+            folder.0.display()
+        );
+        let system = console(&folder, &script);
+        let outcome = block_on(system.update(Scope::User, &[], &mut Say(true, vec![]))).unwrap();
+        assert!(!outcome.finished);
+        let answers = std::fs::read_to_string(folder.0.join("answers")).unwrap();
+        assert_eq!(answers, "y n\n");
+    }
+
+    #[test]
+    fn a_long_answer_is_read_whole_but_not_without_end() {
+        let folder = Folder::new("long");
+        let catalog = |size: u32| {
+            let script = format!(
+                r#"[ "$1" = update ] && exit
+printf '[{{"ref":"app/io.x.One/x86_64/stable","origin":"lab","description":"'
+head -c {size} /dev/zero | tr '\0' x; printf '"}}]'"#
+            );
+            block_on(console(&folder, &script).catalog(Scope::User, "lab"))
+        };
+        assert_eq!(catalog(2_000_000).unwrap().len(), 1);
+        assert!(catalog(17_000_000).is_err());
+        // lines of 3 + 3 + 1 bytes: whole characters never add up to exactly the limit
+        let system = console(&folder, "yes '……' | head -c 17000000");
+        let e = block_on(system.update(Scope::User, &[], &mut Look)).unwrap_err();
+        assert!(e.message().contains("too much"));
+    }
+
+    #[test]
+    fn the_console_says_what_is_there_and_what_runs() {
+        let folder = Folder::new("console");
+        let script = r#"case "$*" in
+'mask --user') echo 'Masked patterns:'; echo '  io.x.*';;
+'mask --system') echo 'No masked patterns';;
+'ps --columns=application') echo io.x.One; echo io.x.Two; echo io.x.One;;
+*) exit 1;;
+esac"#;
+        let mut system = console(&folder, script);
+        system.proc = folder.0.join("proc");
+        let clock = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        assert!(system.now() >= clock.as_secs().cast_signed());
+        assert!(!block_on(system.game()) && !system.online());
+        folder.write("proc/8/cmdline", "reaper\0AppId=222\0");
+        folder.write(
+            "proc/net/route",
+            "wlan0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n",
+        );
+        assert!(block_on(system.game()) && system.online());
+        assert_eq!(block_on(system.has_masks(Scope::User)), Ok(true));
+        assert_eq!(block_on(system.has_masks(Scope::System)), Ok(false));
+        let running = BTreeSet::from(["io.x.One".to_owned(), "io.x.Two".to_owned()]);
+        assert_eq!(block_on(system.running()), Ok(running));
+        assert!(system.has_flatpak());
+        system.program = folder.0.join("nothing");
+        assert!(!system.has_flatpak());
+    }
+
+    #[test]
     fn an_answer_that_is_not_understood_is_not_up_to_date() {
         let folder = Folder::new("odd");
         let odd = console(&folder, "echo 'error: something new' >&2; echo hello");
         let outcome = block_on(odd.update(Scope::User, &[], &mut Look)).unwrap();
         assert!(!outcome.understood && !outcome.finished);
         assert!(outcome.errors.contains("something new"));
-        let done = console(&folder, "echo 'Nothing to update.'");
+        // a source's text may have bytes that are no character
+        let done = console(&folder, r"printf '\377\nNothing to update.\n'");
         let outcome = block_on(done.update(Scope::User, &[], &mut Look)).unwrap();
         assert!(outcome.understood && outcome.plan.steps.is_empty());
     }
@@ -319,6 +389,9 @@ echo '[{{"ref":"app/io.x.One/x86_64/stable","version":"2","commit":"new"}}]'"#,
             let outcome = block_on(system.uninstall(scope, one, &mut say)).unwrap();
             assert!(outcome.finished);
             assert_eq!(said("args"), format!("uninstall --{place} -- {one}\n"));
+            let outcome = block_on(system.remove_unused(scope, &mut say)).unwrap();
+            assert!(outcome.finished);
+            assert_eq!(said("args"), format!("uninstall --{place} --unused\n"));
         }
     }
 
@@ -332,7 +405,9 @@ echo '[{"ref":"app/io.x.One/x86_64/stable","origin":"lab","name":"One","descript
         let apps = block_on(console(&folder, script).catalog(Scope::User, "lab")).unwrap();
         assert_eq!((apps[0].name.as_str(), apps[0].size), ("One", 2000));
         assert!(block_on(console(&folder, "exit 1").catalog(Scope::User, "lab")).is_err());
-        let mut silent = console(&folder, "exec sleep 20");
+        // after a silent refresh the wait for the list is a short one
+        let script = r#"[ "$1" = update ] && exec sleep 20; sleep 0.7; echo '[]'"#;
+        let mut silent = console(&folder, script);
         silent.reading = Duration::from_millis(300);
         let e = block_on(silent.catalog(Scope::User, "lab")).unwrap_err();
         assert!(crate::parse::explain(e.message()).contains("internet connection"));
@@ -351,6 +426,11 @@ echo '[{"ref":"app/io.x.One/x86_64/stable","origin":"lab","version":"2","commit"
             ("new", "")
         );
         assert_eq!(block_on(slow.catalog(Scope::User, "lab")).unwrap().len(), 1);
+        // one that fails at once is not slow: its list gets the whole time
+        let script = r#"[ "$1" = update ] && exit 1; sleep 0.4; echo '[]'"#;
+        let mut failing = console(&folder, script);
+        failing.reading = Duration::from_millis(1200);
+        assert_eq!(block_on(failing.catalog(Scope::User, "lab")), Ok(vec![]));
     }
 
     #[test]

@@ -73,6 +73,7 @@ fn everything_downloaded_belongs_to_an_app_or_an_addon() {
         .collect();
     // only translations changed for One; Two brings the runtime it needs
     assert_eq!(apps, [("One", "", 1_000_000), ("Two", "2.0", 36_000_000)]);
+    assert_eq!(found.apps[1].commit, "new");
     assert_eq!(
         found.apps[1].key,
         format!("user:app/io.x.Two/{ARCH}/stable")
@@ -84,6 +85,30 @@ fn everything_downloaded_belongs_to_an_app_or_an_addon() {
         ("", 100_000_000)
     );
     assert_eq!(found.installed.len(), 2);
+}
+
+#[test]
+fn a_new_runtime_belongs_to_the_app_that_needs_it() {
+    let all = ["io.x.One", "io.x.Two"].map(|id| installed(true, id, "stable", "a"));
+    let need = |app: &str, runtime: &str| {
+        format!(
+            "Required runtime for {app}/{ARCH}/stable (runtime/{runtime}/{ARCH}/2) found in remote lab\n"
+        )
+    };
+    let rows = [
+        row("io.x.One", "stable", 'u', 1),
+        row("io.x.Two", "stable", 'u', 2),
+        row("io.x.Base", "2", 'i', 10),
+        row("io.x.Kit", "2", 'i', 20),
+        row("io.x.Kit.Locale", "2", 'i', 40),
+    ];
+    let mut text = need("io.x.One", "io.x.Base") + &need("io.x.Two", "io.x.Kit");
+    for (at, row) in rows.iter().enumerate() {
+        text += &row.replacen("1.", &format!("{}.", at + 1), 1);
+    }
+    let found = assemble(Scope::User, &all, &parse_plan(&text), &[], false, &[]);
+    let sizes: Vec<_> = found.apps.iter().map(|app| app.size).collect();
+    assert_eq!(sizes, [11_000_000, 62_000_000]);
 }
 
 #[test]

@@ -168,6 +168,20 @@ fn another_architecture_has_a_cell_of_its_own() {
 }
 
 #[test]
+fn only_a_numbered_row_with_a_whole_name_is_a_step() {
+    // a permission may have any name, also one that ends like the number of a row
+    for name in ["odd.", "."] {
+        let plan = parse_plan(&format!("New io.x.A permissions:\n    {name}\tnetwork\n"));
+        assert_eq!(plan.permissions["io.x.A"], [name, "network"]);
+        assert!(!plan.garbled);
+    }
+    for (id, branch) in [("--force", "stable"), ("io.x.A", "--force")] {
+        let plan = parse_plan(&format!(" 1.\t   \t{id}\t{branch}\tr\n"));
+        assert!(plan.garbled && plan.steps.is_empty(), "{id} {branch}");
+    }
+}
+
+#[test]
 fn a_branch_named_like_an_operation_is_a_branch() {
     for branch in ["i", "u", "r"] {
         for arch in [None, Some("i386")] {
@@ -354,6 +368,10 @@ fn reasons_are_for_people() {
         (
             "F: Warning: Treating remote fetch error as non-fatal\nWarning: Failed to do it: odd\nerror: There were",
             "Failed to do it: odd",
+        ),
+        (
+            "F: Warning: Treating remote fetch error as non-fatal since app/a/b/c is already installed: odd",
+            "no answer from its source",
         ),
         ("", "gave no reason"),
     ] {

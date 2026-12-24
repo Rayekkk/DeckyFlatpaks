@@ -45,6 +45,8 @@ struct Fake {
     offline: Cell<bool>,
     /// No program and no installations.
     missing: Cell<bool>,
+    /// The program is there, but has no installation yet.
+    bare: Cell<bool>,
     running: RefCell<BTreeSet<String>>,
     /// The refs of each real update, in order.
     updated: RefCell<Vec<String>>,
@@ -94,7 +96,7 @@ impl Console for Rc<Fake> {
         !self.offline.get()
     }
     fn exists(&self, scope: Scope) -> bool {
-        !self.missing.get()
+        !(self.missing.get() || self.bare.get())
             && (scope == Scope::User || self.refs.borrow().iter().any(|(s, _)| *s == scope))
     }
     fn has_flatpak(&self) -> bool {
@@ -200,6 +202,7 @@ impl Console for Rc<Fake> {
             .any(|(s, r)| *s == scope && r.masked))
     }
     async fn running(&self) -> Result<BTreeSet<String>, Error> {
+        tokio::task::yield_now().await;
         Ok(self.running.borrow().clone())
     }
     async fn update(
@@ -504,8 +507,36 @@ fn a_check_lists_apps_before_addons_and_survives_a_restart() {
     assert_eq!(t.state()["addons"][0]["items"][0]["name"], "Mesa");
     assert_eq!(t.state()["checked_at"], 1_800_000_000);
     assert_eq!(t.state()["error"], "");
+    let answer = t.run(t.service.clone().get_state(())).unwrap();
+    assert_eq!(answer["state"], t.state());
     t.restart();
     assert_eq!(t.names("apps"), ["One", "Two"]);
+}
+
+#[test]
+fn damaged_settings_come_back_from_their_copy() {
+    let mut t = Test::new("damaged-settings");
+    t.option("interval", json!(6));
+    for text in ["{", "[]"] {
+        std::fs::write(t.folder.join("settings.json"), text).unwrap();
+        t.restart();
+        assert_eq!(t.state()["settings"]["interval"], 6, "{text}");
+    }
+}
+
+#[test]
+fn the_updater_ends_with_the_plugin_and_needs_a_home_folder() {
+    let t = Test::new("updater");
+    t.service.stop();
+    let check = t.service.clone().updates_check((Channel::Stable,));
+    let download = t.service.clone();
+    let download = download.updates_download(("1.0.1".into(), Channel::Stable));
+    for answer in [t.run(check), t.run(download)] {
+        let answer = answer.unwrap();
+        assert_eq!(answer["ok"], false);
+        assert!(answer["error"].as_str().unwrap().contains("cancelled"));
+    }
+    assert!(updater(Path::new("home"), "1.0.0").is_none());
 }
 
 #[test]
@@ -565,6 +596,42 @@ fn one_silent_source_does_not_hide_the_others() {
 }
 
 #[test]
+fn one_silent_installation_is_a_problem_and_no_failure() {
+    let t = Test::new("one-silent");
+    for id in ["io.x.One", "io.x.Two", "io.x.Mesa"] {
+        t.fake.with(id, |r| r.silent = true);
+    }
+    t.check();
+    assert_eq!(t.state()["error"], "");
+    assert_eq!(
+        t.state()["problems"],
+        json!([
+            "The system's apps were not checked. No answer from lab. Check the internet connection."
+        ])
+    );
+}
+
+#[test]
+fn a_silent_source_keeps_only_updates_that_still_wait() {
+    let t = Test::new("still");
+    let other = a_ref(false, "io.x.Other", true);
+    t.fake.refs.borrow_mut().push((Scope::System, other));
+    t.check();
+    for id in ["io.x.One", "io.x.Other"] {
+        t.fake.with(id, |r| r.silent = true);
+    }
+    t.check();
+    assert_eq!(t.names("apps").len(), 2);
+    let addons = t.state()["addons"][0]["items"].clone();
+    assert_eq!(addons.as_array().unwrap().len(), 2);
+    // something else has updated it
+    t.fake
+        .with("io.x.One", |r| r.installed.version = "2".into());
+    t.check();
+    assert_eq!(t.names("apps"), ["Two"]);
+}
+
+#[test]
 fn an_app_flatpak_cannot_plan_does_not_hide_the_others() {
     let t = Test::new("broken");
     t.fake.with("io.x.One", |r| r.broken = true);
@@ -596,6 +663,11 @@ fn without_flatpak_the_panel_says_so() {
     );
     let e = t.run(t.service.clone().find_unused(())).unwrap_err();
     assert_eq!(e.message(), MISSING);
+    // the program alone, before its first app
+    t.fake.missing.set(false);
+    t.fake.bare.set(true);
+    t.check();
+    assert_eq!(t.state()["error"], "");
 }
 
 #[test]
@@ -671,7 +743,12 @@ fn a_stopped_queue_stays_stopped_until_the_next_check() {
 
 #[test]
 fn a_running_automatic_update_follows_the_settings() {
-    for (name, off) in [("skip-now", false), ("off-now", true)] {
+    for (name, option) in [
+        ("skip-now", None),
+        ("off-now", Some(("auto", json!(false)))),
+        ("by-hand-now", Some(("interval", json!(0)))),
+    ] {
+        let off = option.is_some();
         let t = Test::new(name);
         t.option("auto", json!(true));
         t.run(async {
@@ -680,11 +757,8 @@ fn a_running_automatic_update_follows_the_settings() {
                 while me.job.borrow().as_ref().is_none_or(|j| j.percent.is_none()) {
                     tokio::task::yield_now().await;
                 }
-                if off {
-                    me.clone()
-                        .set_option(("auto".into(), json!(false)))
-                        .await
-                        .unwrap();
+                if let Some((option, value)) = option {
+                    me.clone().set_option((option.into(), value)).await.unwrap();
                 } else {
                     me.clone()
                         .set_skipped((key("io.x.Two"), true))
@@ -700,7 +774,7 @@ fn a_running_automatic_update_follows_the_settings() {
         } else {
             &["io.x.One", "io.x.Mesa"]
         };
-        assert_eq!(*t.fake.updated.borrow(), expected);
+        assert_eq!(*t.fake.updated.borrow(), expected, "{name}");
     }
 }
 
@@ -716,7 +790,16 @@ fn waiting_for_a_running_app_leaves_the_last_results() {
     let saved = t.folder.join("last-check.json");
     std::fs::remove_file(&saved).unwrap();
     t.notices();
-    t.tick();
+    t.run(async {
+        // nothing is shown as running meanwhile
+        let look = async {
+            for _ in 0..5 {
+                assert!(t.service.job.borrow().is_none());
+                tokio::task::yield_now().await;
+            }
+        };
+        tokio::join!(t.service.tick(), look).0.unwrap();
+    });
     assert_eq!(t.state()["results"], results);
     assert!(!saved.exists() && t.notices().is_empty());
     // it is closed, but the network is gone
@@ -925,6 +1008,7 @@ fn a_replaced_or_held_app_is_left_alone() {
         ),
         (Some("io.x.Next"), Some(true))
     );
+    assert_eq!(t.names("apps"), ["One", "Two"]);
     assert_eq!(t.service.queue(|_| true), [ADDONS]);
     t.update(&[&key("io.x.One")]).unwrap();
     assert_eq!(t.fake.commit("io.x.One"), "old");
@@ -974,6 +1058,11 @@ fn one_operation_at_a_time_and_a_queue_stops_after_its_item() {
         {
             tokio::task::yield_now().await;
         }
+        let job = t.state()["job"].clone();
+        assert_eq!(
+            (&job["index"], &job["total"], &job["percent"]),
+            (&json!(1), &json!(2), &json!(50))
+        );
         assert_eq!(
             me.clone().check((false,)).await.unwrap_err().message(),
             BUSY
@@ -988,6 +1077,57 @@ fn one_operation_at_a_time_and_a_queue_stops_after_its_item() {
     });
     assert_eq!(*t.fake.updated.borrow(), ["io.x.One"]);
     assert_eq!(t.names("apps"), ["Two"]);
+    // it was closed, so there is nothing to start again
+    assert_eq!(t.state()["results"][0]["restart"], false);
+}
+
+#[test]
+fn what_is_updated_leaves_the_list_also_without_a_new_answer() {
+    let t = Test::new("forget");
+    t.check();
+    t.run(async {
+        let me = &t.service;
+        let keys = vec![key("io.x.One")];
+        me.clone().update((keys, None)).await.unwrap();
+        while me.job.borrow().as_ref().is_none_or(|j| j.percent.is_none()) {
+            tokio::task::yield_now().await;
+        }
+        for id in ["io.x.One", "io.x.Two", "io.x.Mesa"] {
+            t.fake.with(id, |r| r.silent = true);
+        }
+        t.idle().await;
+    });
+    assert_eq!(t.state()["results"][0]["ok"], true);
+    assert_eq!(t.names("apps"), ["Two"]);
+}
+
+#[test]
+fn an_update_flatpak_does_not_plan_is_a_failure() {
+    let t = Test::new("unplanned");
+    t.check();
+    t.fake.with("io.x.One", |r| r.broken = true);
+    t.fake.with("io.x.Two", |r| r.silent = true);
+    t.update(&[&key("io.x.One"), &key("io.x.Two")]).unwrap();
+    let results = t.state()["results"].clone();
+    for (at, why) in ["requires a runtime", "internet connection"]
+        .iter()
+        .enumerate()
+    {
+        assert_eq!(results[at]["ok"], false);
+        assert!(results[at]["error"].as_str().unwrap().contains(why));
+    }
+}
+
+#[test]
+fn the_last_results_stay_until_the_user_checks() {
+    let t = Test::new("results");
+    t.check();
+    t.update(&[&key("io.x.One")]).unwrap();
+    t.later(1);
+    t.open();
+    assert_eq!(t.names("results"), ["One"]);
+    t.check();
+    assert!(t.names("results").is_empty());
 }
 
 #[test]
@@ -1004,7 +1144,7 @@ fn a_panic_gives_the_place_back() {
 
 #[test]
 fn the_background_check_tells_each_update_once() {
-    let mut t = Test::new("notify");
+    let mut t = Test::new("once");
     t.tick();
     let notices = t.notices();
     assert_eq!(
@@ -1141,6 +1281,53 @@ fn skipped_apps_and_switched_off_notifications_stay_quiet() {
 }
 
 #[test]
+fn only_an_automatic_update_is_quiet_without_notifications() {
+    let t = Test::new("quiet-end");
+    t.option("notify", json!(false));
+    t.option("auto", json!(true));
+    t.fake.running.borrow_mut().insert("io.x.One".into());
+    t.tick();
+    assert_eq!(t.fake.updated.borrow().len(), 2);
+    assert!(t.notices().is_empty());
+    t.update(&[&key("io.x.One")]).unwrap();
+    assert_eq!(t.notices()[0]["kind"], "finished");
+}
+
+#[test]
+fn with_nothing_to_do_the_background_leaves_the_console_alone() {
+    // updates wait, but only for the user; or there are none
+    for (name, option, offered) in [
+        ("not-auto", ("auto", json!(false)), true),
+        ("by-hand-only", ("interval", json!(0)), true),
+        ("up-to-date", ("auto", json!(true)), false),
+    ] {
+        let t = Test::new(name);
+        t.option("auto", json!(true));
+        t.option(option.0, option.1);
+        if !offered {
+            for id in ["io.x.One", "io.x.Two", "io.x.Mesa"] {
+                t.fake.with(id, |r| r.offer = None);
+            }
+        }
+        t.check();
+        t.fake.game_in.set(Some(9));
+        t.tick();
+        assert_eq!(t.fake.game_in.get(), Some(9), "{name}");
+    }
+}
+
+#[test]
+fn the_background_goes_on_and_looks_at_nothing_right_after_the_start() {
+    let t = Test::new("start");
+    let ended = t.run(async {
+        let moment = Duration::from_millis(1);
+        tokio::time::timeout(moment, t.service.background()).await
+    });
+    assert!(ended.is_err());
+    assert_eq!(t.fake.looks.get(), 0);
+}
+
+#[test]
 fn nothing_starts_in_the_background_when_it_should_not() {
     let t = Test::new("wait");
     t.fake.game_in.set(Some(0));
@@ -1166,7 +1353,7 @@ fn a_failed_check_is_repeated_after_an_hour() {
     let t = Test::new("retry");
     *t.fake.dead.borrow_mut() = Some(Error::other("error: odd"));
     t.tick();
-    assert!(t.state()["error"].as_str().unwrap().contains("odd"));
+    assert_eq!(t.state()["error"], "Flatpak says: odd");
     *t.fake.dead.borrow_mut() = None;
     t.tick();
     assert!(t.names("apps").is_empty());
@@ -1179,8 +1366,12 @@ fn a_failed_check_is_repeated_after_an_hour() {
 fn a_clock_set_back_does_not_stop_the_checks() {
     let t = Test::new("clock");
     t.check();
-    t.later(-48);
     let looks = t.fake.looks.get();
+    // an hour is no reason to check again
+    t.later(-1);
+    t.tick();
+    assert_eq!(t.fake.looks.get(), looks);
+    t.later(-47);
     t.tick();
     assert!(t.fake.looks.get() > looks);
 }
@@ -1240,6 +1431,8 @@ fn a_failed_automatic_update_waits_for_the_next_check() {
     }
     t.tick();
     t.tick();
+    t.later(2);
+    t.tick();
     assert_eq!(
         *t.fake.updated.borrow(),
         ["io.x.One", "io.x.Two", "io.x.Mesa"]
@@ -1253,6 +1446,10 @@ fn a_failed_automatic_update_waits_for_the_next_check() {
 fn exactly_the_listed_addons_are_removed() {
     let t = Test::new("unused");
     t.fake.with("io.x.Mesa", |r| r.unused = true);
+    // another branch of it is in use
+    let mut old = a_ref(false, "io.x.Mesa", false);
+    old.installed.branch = "old".into();
+    t.fake.refs.borrow_mut().push((Scope::System, old));
     let find = || t.run(t.service.clone().find_unused(())).unwrap();
     assert_eq!(find()["state"]["unused"][0]["name"], "Mesa");
     let seen = vec!["system:io.x.Mesa/stable".to_owned()];
@@ -1263,7 +1460,7 @@ fn exactly_the_listed_addons_are_removed() {
     other.unused = true;
     t.fake.refs.borrow_mut().push((Scope::System, other));
     assert!(remove(&seen).unwrap_err().message().contains("has changed"));
-    assert_eq!(t.fake.refs.borrow().len(), 5);
+    assert_eq!(t.fake.refs.borrow().len(), 6);
     assert_eq!(t.state()["unused"].as_array().unwrap().len(), 2);
     assert!(remove(&seen).is_err());
     let both = vec![seen[0].clone(), "system:io.x.Other/stable".to_owned()];
@@ -1273,7 +1470,7 @@ fn exactly_the_listed_addons_are_removed() {
         (&json!(2), &json!(14))
     );
     assert_eq!(answer["state"]["unused"], json!([]));
-    assert_eq!(t.fake.refs.borrow().len(), 3);
+    assert_eq!(t.fake.refs.borrow().len(), 4);
 }
 
 #[test]
@@ -1326,6 +1523,28 @@ fn progress_counts_what_is_downloaded() {
     assert_eq!(overall(&[], at(2, 0)), 50);
     assert_eq!(overall(&[0, 0], at(1, 50)), 25);
     assert_eq!(overall(&[u64::MAX, u64::MAX], at(2, 100)), 100);
+    // only what is new is reported, and it never goes back
+    let reported = RefCell::new(vec![]);
+    let report = |percent| reported.borrow_mut().push(percent);
+    let mut consent = Consent {
+        id: "io.x.One",
+        name: "One",
+        accepted: &[],
+        new: false,
+        refused: None,
+        sizes: vec![],
+        percent: 0,
+        report: &report,
+    };
+    let plan = Plan {
+        steps: vec![step(Op::Update, "io.x.One"), step(Op::Update, "io.x.Base")],
+        ..Plan::default()
+    };
+    assert!(consent.agree(&plan));
+    for progress in [at(1, 50), at(1, 50), at(1, 0), at(2, 50)] {
+        consent.progress(progress);
+    }
+    assert_eq!(*reported.borrow(), [0, 25, 75]);
 }
 
 #[test]
@@ -1403,6 +1622,19 @@ fn what_has_no_working_source_is_named_and_is_no_problem() {
         (&json!([]), &json!(""), &json!(1_800_000_000))
     );
     assert_eq!(*t.fake.asked.borrow(), ["lab"]);
+    // an add-on in both installations needs telling apart as well
+    let codecs = (Scope::User, of(false, "io.x.Codecs"));
+    t.fake.refs.borrow_mut().push(codecs);
+    t.check();
+    assert_eq!(
+        t.names("unreachable"),
+        [
+            "Old (system)",
+            "Codecs (system)",
+            "Old (user)",
+            "Codecs (user)"
+        ]
+    );
     // it works again
     t.fake.dead_sources.borrow_mut().clear();
     t.check();
@@ -1495,10 +1727,19 @@ fn nothing_to_update_without_a_working_source_is_no_success() {
 fn nothing_to_update_with_unreadable_sources_is_no_success() {
     let t = Test::new("source-unread");
     t.check();
-    t.fake.with("io.x.One", |r| r.offer = None);
+    for id in ["io.x.One", "io.x.Mesa"] {
+        t.fake.with(id, |r| r.offer = None);
+    }
     t.fake.unreadable.set(true);
-    t.update(&[&key("io.x.One")]).unwrap();
-    assert_eq!(t.state()["results"][0]["ok"], false);
+    t.update(&[&key("io.x.One"), ADDONS]).unwrap();
+    let results = t.state()["results"].clone();
+    assert_eq!(
+        (&results[0]["ok"], &results[1]["ok"]),
+        (&json!(false), &json!(false))
+    );
+    // nobody knows what is not in place, so nothing is named
+    let error = results[1]["error"].as_str().unwrap();
+    assert!(!error.contains("Not in place"), "{error}");
 }
 
 #[test]
@@ -1572,6 +1813,7 @@ fn a_search_finds_every_word_and_puts_names_first() {
     assert_eq!(t.found("  PHOTO  editor "), ["Paint"]);
     assert_eq!(t.found("io.x.view"), ["Viewer"]);
     assert!(t.found("paint nothing").is_empty());
+    assert!(t.found(&"x".repeat(200)).is_empty());
     for text in ["", "  ", &"x".repeat(201)] {
         assert!(t.search(text).unwrap_err().is_refusal());
     }
@@ -1613,6 +1855,9 @@ fn too_many_results_are_counted() {
 #[test]
 fn a_catalogue_that_is_not_whole_says_so_and_is_read_again() {
     let t = shop("closed");
+    *t.fake.closed.borrow_mut() = Scope::ALL.map(|scope| (scope, "lab")).into();
+    let e = t.search("paint").unwrap_err();
+    assert!(e.message().contains("internet connection"));
     *t.fake.closed.borrow_mut() = vec![(Scope::User, "lab")];
     let found = t.search("paint").unwrap();
     assert_eq!(found["items"].as_array().unwrap().len(), 3);
@@ -1625,7 +1870,7 @@ fn a_catalogue_that_is_not_whole_says_so_and_is_read_again() {
     t.fake.now.set(t.fake.now.get() + FRESH_PART);
     assert_eq!(t.search("paint").unwrap()["problem"], "");
     // nothing at all is no "nothing found"
-    let t = Test::new("empty");
+    let t = Test::new("no-source");
     let problem = t.search("paint").unwrap()["problem"].clone();
     assert!(problem.as_str().unwrap().contains("no source"));
     t.fake.missing.set(true);
@@ -1681,6 +1926,12 @@ fn an_installation_that_is_not_plain_is_refused() {
     *t.fake.extra.borrow_mut() = Some(step(Op::Remove, "io.x.One"));
     assert!(t.look_at(&paint).unwrap_err().is_refusal());
     assert_eq!(t.install(&paint, &[])["ok"], false);
+    // nor is one that installs something else
+    let plan = Plan {
+        steps: vec![step(Op::Install, "io.x.Codecs")],
+        ..Plan::default()
+    };
+    assert!(!installs(&plan, "io.x.Paint"));
     // a part that does not come is no failure of the app
     *t.fake.extra.borrow_mut() = Some(step(Op::Install, "io.x.Codecs"));
     let done = t.install(&paint, &[]);
@@ -1702,6 +1953,7 @@ fn an_installation_that_is_not_plain_is_refused() {
     *t.fake.stuck.borrow_mut() = "error: No space left on device".into();
     let done = t.install(&key("io.x.Viewer"), &[]);
     assert!(done["error"].as_str().unwrap().contains("free space"));
+    assert_eq!(done["partial"], false);
 }
 
 #[test]
