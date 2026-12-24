@@ -12,7 +12,7 @@ export const size = (bytes: number): string => {
   return `${(bytes / 1e9).toFixed(1)} GB`;
 };
 
-export const ago = (seconds: number): string => {
+const ago = (seconds: number): string => {
   if (seconds < 60) return "just now";
   if (seconds < 3600) return `${Math.floor(seconds / 60)} min ago`;
   if (seconds < 48 * 3600) return `${Math.floor(seconds / 3600)} h ago`;
@@ -49,7 +49,7 @@ export const ready = (state: State) => state.apps.filter(a => !a.skipped && !a.h
 export const addonItems = (state: State) => state.addons.flatMap(group => group.items);
 export const total = (items: Array<{ size: number }>) => items.reduce((sum, item) => sum + item.size, 0);
 
-export const checkedLine = (state: State): string =>
+const checkedLine = (state: State): string =>
   state.checked_at ? `Checked ${ago(state.now - state.checked_at)}` : "Not everything has been checked yet";
 
 /** The first row: what the user came for. `warn` when it is not known whether everything is up to date. */
