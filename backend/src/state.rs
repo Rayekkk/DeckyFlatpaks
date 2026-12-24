@@ -371,7 +371,10 @@ pub fn assemble(
         if let Some(app) = apps
             .iter()
             .filter(|app| part_of(&step.id, &app.id))
-            .max_by_key(|app| app.id.len())
+            .max_by_key(|app| {
+                let arch = step.arch.as_deref().unwrap_or(std::env::consts::ARCH);
+                (app.id.len(), app.branch == step.branch, app.arch == arch)
+            })
         {
             return Some(app);
         }

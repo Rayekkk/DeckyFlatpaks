@@ -87,6 +87,31 @@ fn everything_downloaded_belongs_to_an_app_or_an_addon() {
 }
 
 #[test]
+fn a_part_belongs_to_the_branch_of_its_app() {
+    let beta = installed(true, "io.x.One", "beta", "a");
+    let stable = installed(true, "io.x.One", "stable", "a");
+    let longer = installed(true, "io.x.One.Two", "stable", "a");
+    let mut other = beta.clone();
+    other.arch = "i386".into();
+    let owner = |all: &[Installed], id: &str| {
+        let plan = parse_plan(&row(id, "beta", 'u', 1));
+        let apps = assemble(Scope::User, all, &plan, &[], false, &[]).apps;
+        assert_eq!(apps.len(), 1);
+        apps[0].key.clone()
+    };
+    let key = |i: &Installed| app_key(Scope::User, &i.full_ref());
+    for all in [
+        [beta.clone(), other.clone(), stable.clone()],
+        [stable.clone(), other, beta.clone()],
+    ] {
+        assert_eq!(owner(&all, "io.x.One.Locale"), key(&beta));
+    }
+    // the longest id comes first
+    let all = [longer.clone(), beta, stable];
+    assert_eq!(owner(&all, "io.x.One.Two.Locale"), key(&longer));
+}
+
+#[test]
 fn a_held_back_app_is_told_apart_from_an_unchecked_one() {
     let one = installed(true, "io.x.One", "stable", "a");
     let two = installed(true, "io.x.Two", "stable", "a");
