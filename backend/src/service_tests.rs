@@ -314,7 +314,13 @@ impl Test {
             tokio::task::yield_now().await;
         }
     }
+    /// The button, with the panel open until the end: it takes the notice and shows nothing.
     fn check(&self) {
+        self.check_and_close();
+        self.notices();
+    }
+    /// The button, with the panel closed meanwhile.
+    fn check_and_close(&self) {
         self.run(async {
             self.service.clone().check((false,)).await.unwrap();
             self.idle().await;
@@ -966,6 +972,23 @@ fn a_check_that_outlives_the_panel_is_announced_once() {
     t.option("interval", json!(0));
     t.open();
     assert!(t.notices().is_empty());
+}
+
+#[test]
+fn a_check_by_hand_that_outlives_the_panel_is_announced_too() {
+    let t = Test::new("by-hand");
+    t.check_and_close();
+    assert_eq!(t.notices()[0]["apps"], json!(["One", "Two"]));
+    t.later(24);
+    t.tick();
+    t.check_and_close();
+    assert!(t.notices().is_empty());
+    for (name, value) in [("notify", json!(false)), ("interval", json!(0))] {
+        let t = Test::new(name);
+        t.option(name, value);
+        t.check_and_close();
+        assert!(t.notices().is_empty(), "{name}");
+    }
 }
 
 #[test]

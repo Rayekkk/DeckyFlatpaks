@@ -1191,15 +1191,8 @@ impl<C: Console + 'static> Service<C> {
             if !soft {
                 me.tried.borrow_mut().clear();
             }
-            if soft {
-                // the panel may be closed by now; one that is open shows no notification
-                me.announce();
-                return;
-            }
-            // asked for and on the screen, so no notification follows
-            let news = me.checked.borrow().news(|_| true);
-            me.checked.borrow_mut().notified = news;
-            me.save_check();
+            // the panel may be closed by now; one that is open takes the notice and shows no notification
+            me.announce();
         })
     }
 
