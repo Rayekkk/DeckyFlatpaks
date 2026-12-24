@@ -337,6 +337,18 @@ test('an app that lacks only an add-on is not called "not updated"', async () =>
   assert.ok(q.text().includes('Updated, but not all add-ons: One') && !q.text().includes('Not updated'));
 });
 
+test('an open app that is updated in part has to be restarted too', async () => {
+  const results = [{ key: app('One').key, name: 'One', ok: false, partial: true, error: 'It is updated, but not all of its add-ons are.', restart: true }];
+  const p = await open({ apps: [app('One')], installed: [known('One')] });
+  p.enter('One');
+  p.answers.state = { installed: [known('One')], results };
+  p.h.emit('changed');
+  await settle();
+  assert.ok(p.text().includes('Restart One'));
+  const q = await open({ installed: [known('One')], results });
+  assert.ok(q.text().includes('Restart One'));
+});
+
 test('the end of an update is told on a page that does not show it', async () => {
   let waiting = [];
   const p = await open({}, { take_notices: () => { const state = waiting; waiting = []; return { ok: true, state }; } });

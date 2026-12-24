@@ -56,7 +56,7 @@ const JobRow: FC<Props> = ({ store, state }) => {
 
 /** How the last run ended, until the next check by hand. */
 const Results: FC<{ state: State }> = ({ state }) => {
-  const done = state.results.filter(r => r.ok), failed = state.results.filter(r => !r.ok), restart = done.filter(r => r.restart);
+  const done = state.results.filter(r => r.ok), failed = state.results.filter(r => !r.ok), restart = state.results.filter(r => r.restart);
   if (!state.results.length) return null;
   return <PanelSection title="Last update">
     {failed.map(r => <div key={r.key}>{infoRow(warn(`${r.partial ? "Updated, but not all add-ons" : "Not updated"}: ${r.name}`), r.error)}</div>)}
@@ -117,6 +117,7 @@ const AppPage: FC<Props & { page: { key: string; name: string } }> = ({ store, v
   return <PanelSection>
     {mine && state.job?.kind === "update" ? <JobRow store={store} view={view} state={state} /> : <>
       {failed && infoRow(warn(done.partial ? "Updated, but not all add-ons" : "Not updated"), done.error)}
+      {done?.partial && done.restart && infoRow(`Restart ${done.name}`, "The new version starts the next time you open it.")}
       {app ? infoRow("Update", [change(app), upTo(app.size)].filter(Boolean).join(" · "))
         : !known?.installed ? infoRow("Not installed any more")
         : done?.ok ? infoRow("Up to date", done.restart ? "Restart the app to use the new version." : undefined)

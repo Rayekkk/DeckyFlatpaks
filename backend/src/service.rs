@@ -38,8 +38,6 @@ const FOLDER: &str = "DeckyFlatpaks";
 const NO_HOME: &str = "Decky did not say where your home folder is.";
 const BUSY: &str = "Something else is still running. Wait until it is done.";
 const GONE: &str = "This update is not on the list any more. Check for updates again.";
-/// The error of an app that is updated, but not with all of its add-ons.
-const PARTIAL: &str = "Partial";
 const MISSING: &str = "Flatpak is not installed on this console.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -743,7 +741,15 @@ impl<C: Console + 'static> Service<C> {
             let identities = self.identities(key);
             let seen = accepted.get(key).map_or(&[][..], Vec::as_slice);
             let done = match self.update_one(key, &name, seen).await {
-                Ok(restart) => {
+                Ok((restart, Some(error))) => Done {
+                    key: key.clone(),
+                    name,
+                    ok: false,
+                    partial: true,
+                    error,
+                    restart,
+                },
+                Ok((restart, None)) => {
                     self.forget(key);
                     Done {
                         key: key.clone(),
@@ -761,7 +767,7 @@ impl<C: Console + 'static> Service<C> {
                         key: key.clone(),
                         name,
                         ok: false,
-                        partial: e.name() == PARTIAL,
+                        partial: false,
                         error,
                         restart: false,
                     }
@@ -797,8 +803,14 @@ impl<C: Console + 'static> Service<C> {
         }
     }
 
-    /// Updates one entry and looks whether it is really in place. The answer: its app has to be started again.
-    async fn update_one(&self, key: &str, name: &str, accepted: &[String]) -> Result<bool, Error> {
+    /// Updates one entry and looks whether it is really in place. The answer: its app has to be started again, and what
+    /// to say when the app is updated but not all of its add-ons are.
+    async fn update_one(
+        &self,
+        key: &str,
+        name: &str,
+        accepted: &[String],
+    ) -> Result<(bool, Option<String>), Error> {
         let app = parse_key(key);
         let (scope, refs) = match app {
             Some((scope, full_ref)) => (scope, vec![full_ref.to_owned()]),
@@ -889,7 +901,15 @@ impl<C: Console + 'static> Service<C> {
                 Some(_) if left.iter().any(|l| l == id) => why,
                 Some(_) => {
                     let why = format!("It is updated, but not all of its add-ons are. {why}");
-                    return Err(Error::new(PARTIAL, why));
+                    let itself = outcome.plan.steps.iter().any(|step| step.id == id);
+                    let restart = itself
+                        && self
+                            .console
+                            .running()
+                            .await
+                            .unwrap_or_default()
+                            .contains(id);
+                    return Ok((restart, Some(why)));
                 }
                 None => {
                     let name = |id: &String| {
@@ -909,10 +929,11 @@ impl<C: Console + 'static> Service<C> {
             }));
         }
         let Some((_, full_ref)) = app else {
-            return Ok(false);
+            return Ok((false, None));
         };
         let running = self.console.running().await.unwrap_or_default();
-        Ok(!outcome.plan.steps.is_empty() && running.contains(id_of(full_ref)))
+        let restart = !outcome.plan.steps.is_empty() && running.contains(id_of(full_ref));
+        Ok((restart, None))
     }
 
     /// Takes an updated entry off the list.
@@ -1352,7 +1373,6 @@ fn first_line(e: &Error) -> String {
 fn words(e: &Error) -> String {
     match e.name() {
         NO_FLATPAK => MISSING.to_owned(),
-        PARTIAL => e.message().to_owned(),
         _ if e.is_refusal() => e.message().to_owned(),
         _ => explain(e.message()),
     }

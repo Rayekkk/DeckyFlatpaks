@@ -163,7 +163,19 @@ impl Console for Rc<Fake> {
                 );
                 continue;
             }
-            if r.offer.is_none() || r.masked {
+            if r.masked {
+                continue;
+            }
+            if !r.lacks.is_empty() {
+                outcome.plan.steps.push(Step {
+                    op: Op::Install,
+                    id: r.lacks.clone(),
+                    arch: None,
+                    branch: "stable".into(),
+                    size: 1_000_000,
+                });
+            }
+            if r.offer.is_none() {
                 continue;
             }
             mine.push(at);
@@ -175,15 +187,6 @@ impl Console for Rc<Fake> {
                 branch: r.installed.branch.clone(),
                 size: 1_000_000,
             });
-            if !r.lacks.is_empty() {
-                outcome.plan.steps.push(Step {
-                    op: Op::Install,
-                    id: r.lacks.clone(),
-                    arch: None,
-                    branch: "stable".into(),
-                    size: 1_000_000,
-                });
-            }
             if !r.permissions.is_empty() {
                 outcome
                     .plan
@@ -195,7 +198,7 @@ impl Console for Rc<Fake> {
             }
         }
         outcome.understood = true;
-        if mine.is_empty() || !watcher.agree(&outcome.plan) {
+        if outcome.plan.steps.is_empty() || !watcher.agree(&outcome.plan) {
             return Ok(outcome);
         }
         outcome.finished = true;
@@ -673,6 +676,9 @@ fn an_app_without_a_new_addon_is_updated_in_part() {
     t.fake
         .with("io.x.One", |r| r.lacks = "io.x.One.Locale".into());
     t.fake.with("io.x.Two", |r| r.fails = "odd".into());
+    // both are open
+    let open = ["io.x.One", "io.x.Two"].map(str::to_owned);
+    t.fake.running.borrow_mut().extend(open);
     t.check();
     t.update(&[&key("io.x.One"), &key("io.x.Two")]).unwrap();
     let state = t.state();
@@ -691,6 +697,21 @@ fn an_app_without_a_new_addon_is_updated_in_part() {
     assert_eq!(
         (&notice["done"], &notice["partial"], &notice["failed"]),
         (&json!([]), &json!(["One"]), &json!(["Two"]))
+    );
+    assert_eq!(results[0]["restart"], true);
+    assert_eq!(notice["restart"], json!(["One"]));
+    // now only the add-on is left to come: nothing new to start the app for
+    t.service.checked.borrow_mut().system.apps = vec![crate::state::App {
+        key: key("io.x.One"),
+        id: "io.x.One".into(),
+        ..Default::default()
+    }];
+    t.update(&[&key("io.x.One")]).unwrap();
+    let state = t.state();
+    let result = &state["results"][0];
+    assert_eq!(
+        (&result["partial"], &result["restart"]),
+        (&json!(true), &json!(false))
     );
 }
 
