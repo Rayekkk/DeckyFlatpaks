@@ -30,8 +30,34 @@ You can close the menu during an update. The panel shows the same progress when 
 - **Update** updates only this app and what it needs.
 - **Asks for new permissions** lists what the new version wants on top of what the app already has. The button is then **Allow and update**. If the source publishes yet another version with more permissions before the update starts, nothing is updated and the plugin says so. "permissions that could not be read" means that the app names them in an odd way, which may be an attempt to hide them. Update it only if you trust its source.
 - **Skip this app** is the same switch as in [Skipped apps](#skipped-apps).
+- **Add to Steam** and **Uninstall** are described [below](#installed-apps).
 
 An app whose developers moved to another one is not switched over by the plugin. The page names the new app; switch to it in Discover in Desktop Mode.
+
+### Installed apps
+
+**Installed apps** lists every app, with its version and the space it takes. Each row opens the [page of that app](#one-app).
+
+**Uninstall** asks first. An app that is open is not removed: close it and try again. Its settings and saved data stay in `~/.var/app/` in your home folder, so they are there when you install the app again. Parts that only this app used can be removed in [Unused add-ons](#unused-add-ons).
+
+#### Add to Steam
+
+**Add to Steam** puts the app in your Steam library, among the non-Steam games, so that Gaming Mode can start it. It has no artwork there. When you uninstall the app with this plugin, the shortcut goes too. A shortcut you made another way is left alone.
+
+### Install an app
+
+<p align="center"><img src="screenshots/search.png" alt="The search for a new app with its results" width="340"> <img src="screenshots/install.png" alt="An app before its installation: permissions, download size and source" width="340"></p>
+
+Type a name or a few words and press **Search**. The first search may take a few seconds longer, because it downloads the list of apps. An app is found when its name, its ID or its short description has every word. Descriptions are mostly in English. The search covers all sources set up on the console, such as Flathub, and leaves out themes, plugins and other things that are not apps. It shows up to 40 results.
+
+The page of an app shows what it does and, after a moment:
+
+- **What it may use**: its permissions in Flatpak's own words, for example "network" or "file access: home".
+- **Download**: the most that is downloaded, with a runtime the app needs and the console does not have yet.
+- **Source**: where it comes from, and its ID. Several apps may have the same name; the ID tells them apart. When a source has several branches of one app, the branch is in brackets after the name.
+- **Install for**, when there is a choice: **Everyone (system)** or **Only you (user)**.
+
+**Install** agrees to the permissions on the screen. If the source has published a version that wants more in the meantime, nothing is installed and the plugin says so. You can close the menu during the download; a notification tells you how it ended. After that the page has the buttons of an installed app.
 
 ### Settings
 
@@ -68,6 +94,10 @@ The last row of the panel: the version, the license, Rayek's store and [updates 
 | "There is not enough free space. …" | Free some space, for example with **Unused add-ons**, and try again. The old version still works |
 | "The download failed. …" | Check the network and update again. What was already downloaded is used |
 | "Updated, but not all add-ons" · "It is updated, but not all of its add-ons are. …" | The app works in its new version. Update again later |
+| "It is open. Close it and try again." | An app is uninstalled only while it is closed. Some apps keep running in the background after their window is closed |
+| "This app is not offered any more. Search again." | The source was removed or switched off, or does not have the app now |
+| "Not everything was searched" · "Not searched: …" | These sources did not answer. The results are from the others. After a minute a search asks them again; one that stays silent can keep it waiting for two and a half minutes |
+| "Steam did not add it. Try again." | Steam did not take the shortcut. Restart Steam if it happens again |
 | "Restart …" | The app was open during the update. The new version starts the next time |
 | "Held back in Flatpak" | The app or add-on is masked. `flatpak mask` in a terminal in Desktop Mode lists the masks |
 | "Something else is still running. …" | One thing runs at a time. Wait for the check or the update to end |
@@ -88,7 +118,7 @@ When there is a newer release, a row at the top of the panel opens **About**. **
 
 ## What was tested
 
-On a Legion Go 2 with SteamOS 3.9.10, Flatpak 1.18.4 and Decky 4.0.0. All changes were made to small test apps from a private source; the real apps on the console were only read.
+On a Legion Go 2 with SteamOS 3.9.10, Flatpak 1.18.4 and Decky 4.0.0. Changes were made only to small test apps, most of them from a private source; the other apps on the console were only read.
 
 - Updates in the user's installation through the plugin: progress, three apps and an add-on in one queue, an app that asks for a new permission left alone. No file there belonged to root afterwards.
 - Updates in a system installation, run by the plugin's program on a separate copy.
@@ -99,10 +129,12 @@ On a Legion Go 2 with SteamOS 3.9.10, Flatpak 1.18.4 and Decky 4.0.0. All change
 - An app whose runtime is offered nowhere: only that app is reported, the others were updated.
 - Automatic updates: nothing started while a simulated game ran, an open app was left alone, the rest was updated.
 - Unused add-ons: exactly the listed one was removed.
+- A small game from Flathub, from the search to the end, once for the system and once only for the user: installed, added to Steam and started from the library. The system one was not removed while it was open. Once closed, each was removed together with its shortcut, and the list of everything else installed was the same as before.
+- Sources that refuse the connection or never answer: the first failed at once, the second had said nothing after 100 seconds. That is why each source is searched alone and has a time limit.
 - An app that hides its new permissions behind odd names: they were shown, and the automatic update left it alone. An app that imitates Flatpak's own table was refused.
 - At rest the backend used no measurable processor time, woke up about once in 45 seconds, and took 8 MB of memory.
 
-Not checked: other handhelds, ARM devices, older versions of Flatpak, a real game (a simulated one was used), a console put to sleep during a download, more than one user on the console, installations on an SD card, and updating the plugin from a real release.
+Not checked: typing on the on-screen keyboard (it opens in the search field), installing an app that brings a new runtime through the panel, other handhelds, ARM devices, older versions of Flatpak, a real game during an update (a simulated one was used), a console put to sleep during a download, more than one user on the console, installations on an SD card, and updating the plugin from a real release.
 
 ## How it works
 
@@ -112,9 +144,12 @@ The plugin asks Flatpak and shows its answers. It has no list of apps of its own
 - **An update** is the same command, answered with "yes" when the plan asks for nothing you have not seen. Afterwards the plugin compares what is installed instead of trusting the exit code.
 - **A source that does not answer** makes Flatpak say that there is nothing to update. The plugin looks for its warning, so it can tell the two apart. Flatpak passes over apps whose source was removed or switched off, so the plugin compares them with the list of sources.
 - **Names of permissions** come from the app itself, and Flatpak prints them as they are. What the plugin cannot read for certain counts as a new permission.
+- **A search** first refreshes the local list of apps of each source, then asks for its apps. The answers are kept for 10 minutes.
+- **A new app** goes the same way as an update: the plan of `flatpak install` is read, answered with "no" and shown, and only **Install** answers "yes" to a plan that asks for no more.
+- **A removal** is agreed to only when the plan removes that app and installs nothing. Flatpak would remove an app that is open, so the plugin looks first.
 - **Unused add-ons** come from Flatpak's own list, which also counts the apps in your user installation.
 
-It runs as root, because SteamOS lets only root change the system installation in Gaming Mode. For your user installation the commands run as your user, so no file there ends up belonging to root. The panel can only name entries of the list the backend has made; it cannot pass commands or options.
+It runs as root, because SteamOS lets only root change the system installation in Gaming Mode. For your user installation the commands run as your user, so no file there ends up belonging to root. The panel can only name apps and sources, which the backend compares with what Flatpak has; it cannot pass commands or options.
 
 Flatpak downloads from the sources you have set up, Flathub among them. The plugin itself connects only to GitHub, for [its own updates](#updates).
 

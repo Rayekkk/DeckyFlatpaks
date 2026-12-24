@@ -7,7 +7,7 @@
 [![Tested on](https://img.shields.io/badge/tested_on-Legion_Go_2-6E40C9?style=flat-square&logoColor=white&logo=lenovo)](#requirements)
 [![SteamOS 3.9.10](https://img.shields.io/badge/SteamOS-3.9.10-0E7490?style=flat-square&logoColor=white&logo=steam)](#requirements)
 
-**A Decky plugin that keeps your Flatpak apps up to date on SteamOS without going to Desktop Mode.** It shows what is waiting and how much there is to download, updates one app or all of them, and can check or update by itself while you do not play.
+**A Decky plugin that updates, installs and removes Flatpak apps on SteamOS without going to Desktop Mode.** It shows what is waiting and how much there is to download, and can check or update by itself while you do not play. A new app can be added to your Steam library, so it starts in Gaming Mode.
 
 [Features](#features) · [Requirements](#requirements) · [Installation](#installation) · [Quick start](#quick-start) · [Common problems](#common-problems) · [Documentation](#documentation)
 
@@ -15,9 +15,10 @@
 
 <table>
 <tr>
-<td align="center" width="33%"><a href="docs/screenshots/updates.png"><img src="docs/screenshots/updates.png" alt="The panel with three app updates, their versions and sizes"></a><br><a href="docs/GUIDE.md#updates-of-your-apps">Updates</a></td>
-<td align="center" width="33%"><a href="docs/screenshots/app.png"><img src="docs/screenshots/app.png" alt="The page of one app that asks for a new permission"></a><br><a href="docs/GUIDE.md#one-app">One app</a></td>
-<td align="center" width="33%"><a href="docs/screenshots/settings.png"><img src="docs/screenshots/settings.png" alt="The settings: background checks, notifications, automatic updates and skipped apps"></a><br><a href="docs/GUIDE.md#settings">Settings</a></td>
+<td align="center" width="25%"><a href="docs/screenshots/updates.png"><img src="docs/screenshots/updates.png" alt="The panel with three app updates, their versions and sizes"></a><br><a href="docs/GUIDE.md#updates-of-your-apps">Updates</a></td>
+<td align="center" width="25%"><a href="docs/screenshots/app.png"><img src="docs/screenshots/app.png" alt="The page of one app that asks for a new permission"></a><br><a href="docs/GUIDE.md#one-app">One app</a></td>
+<td align="center" width="25%"><a href="docs/screenshots/search.png"><img src="docs/screenshots/search.png" alt="The search for a new app with its results"></a><br><a href="docs/GUIDE.md#install-an-app">Search</a></td>
+<td align="center" width="25%"><a href="docs/screenshots/install.png"><img src="docs/screenshots/install.png" alt="An app before its installation: permissions, download size and source"></a><br><a href="docs/GUIDE.md#install-an-app">Install an app</a></td>
 </tr>
 </table>
 
@@ -31,6 +32,9 @@
 | **[Background checks](docs/GUIDE.md#settings)** | Get one notification when there is something new. On from the start, once a day |
 | **[Automatic updates](docs/GUIDE.md#settings)** | Let the plugin update by itself, never during a game and never an app that is open. Off from the start |
 | **[Skipped apps](docs/GUIDE.md#skipped-apps)** | Leave out the apps you do not want to update |
+| **[Install an app](docs/GUIDE.md#install-an-app)** | Search Flathub and your other sources, see what an app may use and how much it downloads, then install it |
+| **[Uninstall an app](docs/GUIDE.md#installed-apps)** | Remove an app that is not open. Its settings and saved data stay |
+| **[Add to Steam](docs/GUIDE.md#add-to-steam)** | Put an app in your Steam library, so that Gaming Mode can start it |
 | **[Unused add-ons](docs/GUIDE.md#unused-add-ons)** | Look at what no app uses any more, then remove it |
 
 **Safety:** an update that is cut short leaves the old version working. The plugin says an app is updated only after it has checked that the new version is in place, and it never says "up to date" when a source did not answer. It does not touch the data of your apps.
@@ -62,7 +66,8 @@ Not checked yet: other handhelds, ARM devices, older versions of Flatpak, a cons
 1. Open the Quick Access Menu, go to Decky and choose **Decky Flatpaks**. It checks for updates by itself.
 2. Press **Update all**. If an app asks for new permissions, you see them first.
 3. Close the menu if you like: the update goes on, and a notification tells you how it ended.
-4. In **Settings**, choose how often to check, and turn on **Automatic updates** if you want them.
+4. To get a new app, open **Install an app**, search for it and press **Install**. Then press **Add to Steam** to start it from your library.
+5. In **Settings**, choose how often to check, and turn on **Automatic updates** if you want them.
 
 ## Common problems
 
@@ -72,13 +77,14 @@ Not checked yet: other handhelds, ARM devices, older versions of Flatpak, a cons
 | "Not checked" · "No answer from …" | That source did not answer. Everything else was checked. Try again later |
 | "There is not enough free space. …" | Free some space, for example with **Unused add-ons**, and try again |
 | "Restart …" after an update | The app was open. It uses the new version the next time you start it |
+| "It is open. Close it and try again." | An app is uninstalled only while it is closed |
 | An app says "Held back in Flatpak" | It is masked in Flatpak itself (`flatpak mask`). The plugin respects that |
 
 More answers are in the [full guide](docs/GUIDE.md#troubleshooting). Still stuck? [Open an issue](https://github.com/Rayekkk/DeckyFlatpaks/issues) with your device, SteamOS version and the version of Decky Flatpaks.
 
 ## Documentation
 
-- [Guide](docs/GUIDE.md): every screen and option, from the [list of updates](docs/GUIDE.md#updates-of-your-apps) to the [settings](docs/GUIDE.md#settings)
+- [Guide](docs/GUIDE.md): every screen and option, from the [list of updates](docs/GUIDE.md#updates-of-your-apps) and [installing apps](docs/GUIDE.md#install-an-app) to the [settings](docs/GUIDE.md#settings)
 - [Troubleshooting](docs/GUIDE.md#troubleshooting) and [what was tested](docs/GUIDE.md#what-was-tested)
 - [How it works](docs/GUIDE.md#how-it-works): why it runs as root, and what it asks Flatpak for
 - [Updates of the plugin](docs/GUIDE.md#updates) and [changelog](CHANGELOG.md)
