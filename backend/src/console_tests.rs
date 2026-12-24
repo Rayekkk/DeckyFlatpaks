@@ -76,13 +76,25 @@ mod unix {
         tokio::task::LocalSet::new().block_on(&runtime, f)
     }
 
+    /// Puts `text` in place of `flatpak`. A process that another test starts at that moment may hold the new file open
+    /// for writing, and then it does not run yet ("Text file busy").
+    fn write_flatpak(folder: &Folder, text: &str) -> PathBuf {
+        folder.write("flatpak", text);
+        let program = folder.0.join("flatpak");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        while std::process::Command::new(&program)
+            .arg("config")
+            .output()
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::ExecutableFileBusy)
+        {}
+        program
+    }
+
     /// A console whose `flatpak` is `script`.
     fn console(folder: &Folder, script: &str) -> System {
         let languages =
             r#"[ "$1" = config ] && { echo 'languages: *unset* (default: pl)'; exit; }"#;
-        folder.write("flatpak", &format!("#!/bin/sh\n{languages}\n{script}\n"));
-        let program = folder.0.join("flatpak");
-        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let program = write_flatpak(folder, &format!("#!/bin/sh\n{languages}\n{script}\n"));
         System {
             program,
             system_dir: folder.0.join("system"),
@@ -443,7 +455,7 @@ echo '[{"ref":"app/io.x.One/x86_64/stable","origin":"lab","version":"2","commit"
                 "#!/bin/sh\n[ \"$1\" = config ] && {{ echo 'languages: *unset* (default: {default})'; exit; }}\nenv > '{}/env'; echo 'Nothing to update.'",
                 folder.0.display()
             );
-            folder.write("flatpak", &script);
+            write_flatpak(&folder, &script);
             block_on(system.update(Scope::User, &[], &mut Look)).unwrap();
             std::fs::read_to_string(folder.0.join("env")).unwrap()
         };
