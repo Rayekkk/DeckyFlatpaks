@@ -845,35 +845,47 @@ impl<C: Console + 'static> Service<C> {
                 },
             ));
         }
-        // Flatpak also finds nothing to update when the source has gone since the last check
+        let mut errors = outcome.errors;
+        let silent = parse_unchecked(&errors);
+        let requested = before.iter().filter(|i| refs.contains(&i.full_ref()));
+        // the rest of the plan may have been done without them
+        let (silent, others): (Vec<_>, Vec<_>) =
+            requested.partition(|i| silent.contains(&i.full_ref()));
+        let mut left: Vec<String> = silent.into_iter().map(|i| i.id.clone()).collect();
+        // Flatpak passes over what is current, but also over what has lost its source since the last check
+        let planned = |i: &Installed| {
+            let mut steps = outcome.plan.steps.iter();
+            steps.any(|step| installed_for(&before, step) == Some(i))
+        };
+        let passed: Vec<_> = others.into_iter().filter(|i| !planned(i)).collect();
         let mut lost = vec![];
-        if outcome.plan.steps.is_empty() {
-            let working = self.console.sources(scope).await?;
-            let gone =
-                |i: &&Installed| refs.contains(&i.full_ref()) && !working.contains(&i.origin);
-            lost.extend(before.iter().filter(gone).map(|i| i.id.clone()));
+        if !passed.is_empty() {
+            match self.console.sources(scope).await {
+                Ok(working) => {
+                    let gone = passed.iter().filter(|i| !working.contains(&i.origin));
+                    lost.extend(gone.map(|i| i.id.clone()));
+                }
+                Err(e) if outcome.plan.steps.is_empty() => return Err(e),
+                // the rest is done, so only these are not certain
+                Err(e) => {
+                    left.extend(passed.iter().map(|i| i.id.clone()));
+                    let why = first_line(&e);
+                    errors += &format!("\nerror: {}", why.trim_start_matches("error: "));
+                }
+            }
         }
         let after = self.console.list(scope).await?;
-        let mut left = unfinished(&outcome.plan, &before, &after, outcome.finished);
-        let silent = parse_unchecked(&outcome.errors);
-        let silent = before.iter().filter(|i| {
-            let full_ref = i.full_ref();
-            refs.contains(&full_ref) && silent.contains(&full_ref)
-        });
-        // the rest of the plan may have been done without them
-        left.extend(silent.map(|i| i.id.clone()));
-        left.extend(lost.iter().cloned());
-        if !left.is_empty() {
+        left.extend(unfinished(&outcome.plan, &before, &after, outcome.finished));
+        if !left.is_empty() || !lost.is_empty() {
             info!(
                 "not in place after the update of {key}: {}",
-                left.join(", ")
+                [left.as_slice(), &lost].concat().join(", ")
             );
             let id = app.map_or("", |(_, full_ref)| id_of(full_ref));
-            let why = match lost.is_empty() {
-                true => explain(&outcome.errors),
-                false => "It has no working source.".into(),
-            };
+            let why = explain(&errors);
+            let no_source = "It has no working source.";
             return Err(Error::refusal(match app {
+                Some(_) if !lost.is_empty() => no_source.into(),
                 Some(_) if left.iter().any(|l| l == id) => why,
                 Some(_) => {
                     let why = format!("It is updated, but not all of its add-ons are. {why}");
@@ -884,9 +896,15 @@ impl<C: Console + 'static> Service<C> {
                         let known = before.iter().find(|i| i.id == *id);
                         known.map_or_else(|| id.clone(), |i| i.name.clone())
                     };
-                    let names: BTreeSet<String> = left.iter().map(name).collect();
-                    let names: Vec<String> = names.into_iter().collect();
-                    format!("Not in place: {}. {why}", names.join(", "))
+                    let line = |ids: &[String], why: &str| {
+                        let names: BTreeSet<String> = ids.iter().map(name).collect();
+                        let names: Vec<String> = names.into_iter().collect();
+                        format!("Not in place: {}. {why}", names.join(", "))
+                    };
+                    let lines = [(&lost, no_source), (&left, &why)];
+                    let lines = lines.iter().filter(|(ids, _)| !ids.is_empty());
+                    let lines: Vec<String> = lines.map(|(ids, why)| line(ids, why)).collect();
+                    lines.join(" ")
                 }
             }));
         }

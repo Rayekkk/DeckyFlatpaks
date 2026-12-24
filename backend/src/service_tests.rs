@@ -1343,3 +1343,44 @@ fn nothing_to_update_with_unreadable_sources_is_no_success() {
     t.update(&[&key("io.x.One")]).unwrap();
     assert_eq!(t.state()["results"][0]["ok"], false);
 }
+
+#[test]
+fn addons_of_several_sources_are_told_apart() {
+    let lost = "Not in place: Codecs. It has no working source.";
+    let odd = "Flatpak says: Flatpak's list of sources is not understood";
+    for (name, unreadable, fails, expected) in [
+        ("lost", false, "", lost.to_owned()),
+        (
+            "lost-and-failed",
+            false,
+            "odd",
+            format!("{lost} Not in place: Mesa. Flatpak says: odd"),
+        ),
+        // Mesa is done, so the result still says what is certain
+        (
+            "unread",
+            true,
+            "",
+            format!("Not in place: Codecs, Other. {odd}"),
+        ),
+    ] {
+        let t = Test::new(name);
+        let addon = |id: &str, source: &str| {
+            let mut r = a_ref(false, id, true);
+            r.installed.origin = source.into();
+            (Scope::System, r)
+        };
+        let more = [addon("io.x.Codecs", "gone"), addon("io.x.Other", "lab")];
+        t.fake.refs.borrow_mut().extend(more);
+        t.check();
+        // since then one source has gone, and Other was updated by something else
+        t.fake.dead_sources.borrow_mut().insert("gone".into());
+        t.fake.with("io.x.Other", |r| r.offer = None);
+        t.fake.with("io.x.Mesa", |r| r.fails = fails.into());
+        t.fake.unreadable.set(unreadable);
+        t.update(&[ADDONS]).unwrap();
+        assert_eq!(*t.fake.updated.borrow(), ["io.x.Mesa"]);
+        assert_eq!(t.state()["results"][0]["error"], expected, "{name}");
+        assert_eq!(t.state()["results"][0]["ok"], false);
+    }
+}
