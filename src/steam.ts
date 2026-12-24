@@ -23,7 +23,7 @@ const library = () => (window as unknown as { appStore?: { allApps?: Overview[] 
 export const canAdd = () => !!steam()?.AddShortcut && Array.isArray(library());
 
 /** `system:app/<id>/<arch>/<branch>` as the options that start exactly this app. */
-export const command = (key: string): string => {
+const command = (key: string): string => {
   const [scope, ref] = key.split(":"), [, id, arch, branch] = ref.split("/");
   return `run --${scope} --arch=${arch} --branch=${branch} ${id}`;
 };

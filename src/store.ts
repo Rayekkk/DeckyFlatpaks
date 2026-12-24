@@ -27,7 +27,7 @@ export type Unused = { scope: Scope; id: string; branch: string; name: string; s
 /** An app that can be installed, and where to and from: `key` is the one it has once it is installed there. */
 export type Place = { key: string; scope: Scope; source: string };
 export type Listed = { ref: string; name: string; description: string; version: string; size: number; places: Place[] };
-export type Found = { items: Listed[]; more: number; problem: string };
+type Found = { items: Listed[]; more: number; problem: string };
 /** What installing an app downloads and allows. */
 export type Offer = { key: string; source: string; permissions: string[]; size: number };
 export type State = {
