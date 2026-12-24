@@ -2,7 +2,7 @@
 
 All notable changes to Decky Flatpaks, newest first.
 
-## [1.0.0] - Unreleased
+## [1.0.0] - 2026-12-24
 
 ### ✨ Added
 
