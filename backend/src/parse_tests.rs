@@ -359,6 +359,33 @@ fn only_whole_refs_reach_flatpak() {
     }
 }
 
+#[test]
+fn a_source_works_when_it_has_an_address_and_is_not_switched_off() {
+    let sources = br#"[
+        {"name": "flathub", "url": "https://dl.flathub.org/repo/", "options": ""},
+        {"name": "disabled", "url": "https://x.org/", "options": "no-gpg-verify"},
+        {"name": "off", "url": "https://x.org/", "options": "disabled,no-enumerate"},
+        {"name": "bundle", "url": "", "options": "disabled,no-enumerate,no-gpg-verify"},
+        {"name": "odd", "url": "-", "options": ""}
+    ]"#;
+    let working = parse_sources(sources).unwrap();
+    assert_eq!(
+        working.into_iter().collect::<Vec<_>>(),
+        ["disabled", "flathub"]
+    );
+    assert!(parse_sources(b"[]").unwrap().is_empty());
+    // what is not understood is never taken for "no source"
+    for odd in [
+        "",
+        "{}",
+        r#"[{"name": "flathub", "url": "https://x.org/"}]"#,
+        r#"[{"name": "flathub", "url": null, "options": ""}]"#,
+        r#"["flathub"]"#,
+    ] {
+        assert!(parse_sources(odd.as_bytes()).is_err(), "{odd}");
+    }
+}
+
 proptest! {
     /// Anything a source can send is read without a panic, and nothing unsafe comes out of it.
     #[test]

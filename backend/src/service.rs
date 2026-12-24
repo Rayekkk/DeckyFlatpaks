@@ -19,7 +19,10 @@ use serde::Serialize;
 
 use crate::console::{Console, Look, NO_FLATPAK, Outcome, Scope, Watcher};
 use crate::parse::{Installed, Op, Plan, Progress, explain, parse_unchecked};
-use crate::state::{Checked, Found, Settings, app_key, assemble, installed_for, merge, parse_key};
+use crate::state::{
+    Checked, Found, Known, Settings, app_key, assemble, installed_for, merge, parse_key,
+    unreachable,
+};
 
 /// The console has better things to do right after its start.
 const FIRST: Duration = Duration::from_secs(90);
@@ -361,6 +364,17 @@ impl<C: Console + 'static> Service<C> {
         let mut installed: Vec<Value> = installed.into_values().collect();
         installed.sort_by_key(|app| app["name"].as_str().unwrap_or_default().to_lowercase());
         let problems: Vec<&String> = all.iter().flat_map(|(_, f)| &f.problems).collect();
+        let lost = |scope: Scope| checked.found(scope).unreachable.iter();
+        let both = |known: &Known| {
+            let same = |scope: &Scope| lost(*scope).any(|other| other.id == known.id);
+            twice(&known.id) || Scope::ALL.iter().all(same)
+        };
+        let unreachable = Scope::ALL
+            .into_iter()
+            .flat_map(|scope| lost(scope).map(move |i| (scope, i)));
+        let unreachable: Vec<Value> = unreachable
+            .map(|(scope, i)| json!({"key": i.key, "name": name_in(&i.name, scope, both(i))}))
+            .collect();
         let held: Vec<&String> = all.iter().flat_map(|(_, f)| &f.held).collect();
         json!({
             "version": self.version,
@@ -369,6 +383,7 @@ impl<C: Console + 'static> Service<C> {
             "apps": apps,
             "addons": addons,
             "held_addons": held,
+            "unreachable": unreachable,
             "installed": installed,
             "problems": problems,
             "error": checked.error,
@@ -484,6 +499,7 @@ impl<C: Console + 'static> Service<C> {
         if installed.is_empty() {
             return Ok(None);
         }
+        let working = self.console.sources(scope).await?;
         let mut problems = vec![];
         let mut broken = vec![];
         let whole = self.console.update(scope, &[], &mut Look).await?;
@@ -531,8 +547,9 @@ impl<C: Console + 'static> Service<C> {
             sources.sort_unstable();
             sources.dedup();
             // a name that Flatpak could take for a file or an option is not asked for
-            let asked =
-                |s: &&str| !s.is_empty() && !silent.contains_key(s) && !s.contains(['/', ':']);
+            let asked = |s: &&str| {
+                working.contains(*s) && !silent.contains_key(s) && !s.contains(['/', ':'])
+            };
             for source in sources.into_iter().filter(asked) {
                 match self.console.offers(scope, source).await {
                     Ok(more) => offers.extend(more),
@@ -545,6 +562,9 @@ impl<C: Console + 'static> Service<C> {
         // its translations alone may have an update, which would only fail with the app
         found.apps.retain(|app| !broken.contains(&app.id));
         found.problems.extend(problems);
+        let mut lost = unreachable(scope, &installed, &working, &plan);
+        lost.retain(|lost| !found.apps.iter().any(|app| app.key == lost.key));
+        found.unreachable = lost;
         self.keep_unchecked(scope, &mut found, &installed, &unchecked);
         Ok(Some(found))
     }

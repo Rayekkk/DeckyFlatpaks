@@ -7,7 +7,7 @@ const { harness, all, find, findText, settle } = require('./frontend_harness.cjs
 
 const NOW = 1_800_000_000;
 const base = { version: '0.1.0', home: '/home/deck', settings: { interval: 24, notify: true, auto: false }, apps: [], addons: [],
-  installed: [], held_addons: [], problems: [], error: '', checked_at: NOW - 300, tried_at: NOW - 300, now: NOW, job: null, results: [], unused: null };
+  installed: [], held_addons: [], unreachable: [], problems: [], error: '', checked_at: NOW - 300, tried_at: NOW - 300, now: NOW, job: null, results: [], unused: null };
 const app = (name, over = {}) => ({ key: `system:app/io.x.${name}/x86_64/stable`, scope: 'system', both: false,
   name, version: '1.0', new_version: '1.1', size: 5_000_000, permissions: [], replaced: '', held: false, skipped: false, ...over });
 const known = (name, over = {}) => ({ key: app(name).key, name, scope: 'system', both: false, skipped: false, installed: true, ...over });
@@ -262,6 +262,33 @@ test('unused add-ons are looked for once the running check is over, and not duri
 test('add-ons held back in Flatpak are named', async () => {
   const p = await open({ held_addons: ['Mesa'] });
   assert.ok(p.text().includes('Nothing else to update') && p.text().includes('Add-ons held back in Flatpak'));
+});
+
+test('what has no working source is named and never called up to date', async () => {
+  const lost = name => ({ key: app(name).key, name });
+  const p = await open({ unreachable: [lost('One')], installed: [known('One')], apps: [app('Two', { skipped: true })] });
+  assert.equal(find(p.panel(), 'Field', 'Cannot be checked').props.description, 'One. It has no working source.');
+  assert.ok(p.text().includes('Nothing else to update') && !p.text().includes('Everything is up to date'));
+  // the page was opened while the app had an update
+  p.answers.state = { apps: [app('One')], installed: [known('One')] };
+  p.h.emit('changed');
+  await settle();
+  p.enter('One');
+  p.answers.state = { unreachable: [lost('One'), lost('Two')], installed: [known('One')] };
+  p.h.emit('changed');
+  await settle();
+  assert.ok(p.text().includes('Not known') && !p.text().includes('Up to date'));
+  const q = await open({ unreachable: [lost('One'), lost('Two')] });
+  assert.equal(find(q.panel(), 'Field', 'Cannot be checked').props.description, 'One and Two. They have no working source.');
+});
+
+test('add-ons without a working source are not called up to date', async () => {
+  const p = await open({ addons: [addons] });
+  p.enter('Add-ons');
+  p.answers.state = { unreachable: [{ key: 'system:runtime/io.x.Codecs/x86_64/1', name: 'Codecs' }] };
+  p.h.emit('changed');
+  await settle();
+  assert.ok(p.text().includes('Nothing else to update') && !p.text().includes('Up to date'));
 });
 
 test('the end of an update is told on a page that does not show it', async () => {

@@ -30,6 +30,12 @@ struct Ref {
 
 #[derive(Default)]
 struct Fake {
+    /// Sources that are gone or switched off: Flatpak says nothing about what comes from them.
+    dead_sources: RefCell<BTreeSet<String>>,
+    /// The sources asked for versions.
+    asked: RefCell<Vec<String>>,
+    /// Why the sources cannot be read.
+    unreadable: Cell<bool>,
     refs: RefCell<Vec<(Scope, Ref)>>,
     now: Cell<i64>,
     /// Counts down on each look; a game runs once it is at 0.
@@ -90,7 +96,17 @@ impl Console for Rc<Fake> {
         let mine = refs.iter().filter(|(s, _)| *s == scope);
         Ok(mine.map(|(_, r)| r.installed.clone()).collect())
     }
+    async fn sources(&self, _scope: Scope) -> Result<BTreeSet<String>, Error> {
+        if self.unreadable.get() {
+            return Err(Error::other("Flatpak's list of sources is not understood"));
+        }
+        let refs = self.refs.borrow();
+        let all = refs.iter().map(|(_, r)| r.installed.origin.clone());
+        let dead = self.dead_sources.borrow();
+        Ok(all.filter(|source| !dead.contains(source)).collect())
+    }
     async fn offers(&self, scope: Scope, remote: &str) -> Result<Vec<Offer>, Error> {
+        self.asked.borrow_mut().push(remote.into());
         let refs = self.refs.borrow();
         let mine = refs
             .iter()
@@ -128,6 +144,9 @@ impl Console for Rc<Fake> {
         for (at, (s, r)) in self.refs.borrow().iter().enumerate() {
             let full_ref = r.installed.full_ref();
             if *s != scope || !(refs.is_empty() || refs.contains(&full_ref)) {
+                continue;
+            }
+            if self.dead_sources.borrow().contains(&r.installed.origin) {
                 continue;
             }
             if r.broken {
@@ -1089,4 +1108,69 @@ fn a_failed_addon_is_not_tried_again_because_another_one_succeeded() {
 fn the_release_is_packed_under_the_name_the_updater_looks_for() {
     let package: Value = serde_json::from_str(include_str!("../../package.json")).unwrap();
     assert_eq!(package["decky"]["folder"], FOLDER);
+}
+
+#[test]
+fn what_has_no_working_source_is_named_and_is_no_problem() {
+    let t = Test::new("sourceless");
+    let of = |app, id: &str| {
+        let mut r = a_ref(app, id, true);
+        r.installed.origin = "gone".into();
+        r
+    };
+    t.fake.dead_sources.borrow_mut().insert("gone".into());
+    t.fake.refs.borrow_mut().extend([
+        (Scope::System, of(true, "io.x.Old")),
+        (Scope::System, of(false, "io.x.Old.Locale")),
+        (Scope::System, of(false, "io.x.Codecs")),
+        (Scope::User, of(true, "io.x.Old")),
+    ]);
+    t.check();
+    let state = t.state();
+    let user = key("io.x.Old").replace("system:", "user:");
+    let addon = format!("system:runtime/io.x.Codecs/{ARCH}/stable");
+    assert_eq!(
+        state["unreachable"],
+        json!([
+            {"key": key("io.x.Old"), "name": "Old (system)"},
+            {"key": addon, "name": "Codecs"},
+            {"key": user, "name": "Old (user)"},
+        ])
+    );
+    // the rest is known, and nobody is warned for good
+    assert_eq!(t.names("apps"), ["One", "Two"]);
+    assert_eq!(
+        (&state["problems"], &state["error"], &state["checked_at"]),
+        (&json!([]), &json!(""), &json!(1_800_000_000))
+    );
+    assert_eq!(*t.fake.asked.borrow(), ["lab"]);
+    // it works again
+    t.fake.dead_sources.borrow_mut().clear();
+    t.check();
+    assert_eq!(t.state()["unreachable"], json!([]));
+}
+
+#[test]
+fn sources_that_cannot_be_read_fail_the_check() {
+    let t = Test::new("sources");
+    t.fake.unreadable.set(true);
+    t.check();
+    let state = t.state();
+    assert!(!state["error"].as_str().unwrap().is_empty());
+    assert_eq!(state["checked_at"], 0);
+}
+
+#[test]
+fn an_app_with_an_update_is_not_named_as_sourceless() {
+    let t = Test::new("planned");
+    t.fake.dead_sources.borrow_mut().insert("gone".into());
+    let mut app = a_ref(true, "io.x.Old", false);
+    app.installed.origin = "gone".into();
+    // its translations come from a source that works
+    let locale = a_ref(false, "io.x.Old.Locale", true);
+    let both = [(Scope::System, app), (Scope::System, locale)];
+    t.fake.refs.borrow_mut().extend(both);
+    t.check();
+    assert_eq!(t.names("apps"), ["Old", "One", "Two"]);
+    assert_eq!(t.state()["unreachable"], json!([]));
 }

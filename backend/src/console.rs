@@ -78,6 +78,8 @@ pub trait Console {
     /// The program itself is there.
     fn has_flatpak(&self) -> bool;
     async fn list(&self, scope: Scope) -> Result<Vec<Installed>, Error>;
+    /// The names of the sources that can be asked: not removed, switched off or without an address.
+    async fn sources(&self, scope: Scope) -> Result<BTreeSet<String>, Error>;
     /// The updates `remote` has, also those Flatpak was told to hold back. Without a version where it is not known.
     async fn offers(&self, scope: Scope, remote: &str) -> Result<Vec<Offer>, Error>;
     async fn has_masks(&self, scope: Scope) -> Result<bool, Error>;
@@ -201,7 +203,8 @@ mod run {
     use super::{Console, NO_FLATPAK, Outcome, Scope, System, Watcher, game_in, online_in};
     use crate::parse::{
         GARBLED, Installed, Offer, Prompt, clean, has_foreign_words, parse_list, parse_masks,
-        parse_offers, parse_plan, parse_progress, parse_prompt, parse_running, says_nothing_to_do,
+        parse_offers, parse_plan, parse_progress, parse_prompt, parse_running, parse_sources,
+        says_nothing_to_do,
     };
 
     /// Longest wait for an answer that needs no or little network.
@@ -559,6 +562,17 @@ mod run {
             )
         }
 
+        async fn sources(&self, scope: Scope) -> Result<BTreeSet<String>, Error> {
+            let args = [
+                "remotes",
+                &format!("--{}", scope.as_str()),
+                "--show-disabled",
+                "--columns=name,url,options",
+                "--json",
+            ];
+            parse_sources(&self.read(scope, &args).await?)
+        }
+
         async fn offers(&self, scope: Scope, remote: &str) -> Result<Vec<Offer>, Error> {
             let place = format!("--{}", scope.as_str());
             // the versions are in the local copy of the source's catalogue, which a plan does not refresh
@@ -655,6 +669,9 @@ impl Console for System {
         false
     }
     async fn list(&self, _scope: Scope) -> Result<Vec<Installed>, Error> {
+        Err(self.elsewhere())
+    }
+    async fn sources(&self, _scope: Scope) -> Result<BTreeSet<String>, Error> {
         Err(self.elsewhere())
     }
     async fn offers(&self, _scope: Scope, _remote: &str) -> Result<Vec<Offer>, Error> {

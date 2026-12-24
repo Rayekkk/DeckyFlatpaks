@@ -4,7 +4,7 @@
 //! What Flatpak prints, as types. Names, versions and reasons come from the network: one bad entry is left out, never the
 //! whole list. Read from Flatpak 1.18.4 in English and with `FLATPAK_FANCY_OUTPUT=0`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use dk::{Error, Value};
 
@@ -190,6 +190,27 @@ pub fn parse_list(output: &[u8]) -> Result<Vec<Installed>, Error> {
         .into_iter()
         .filter_map(entry)
         .collect())
+}
+
+/// `remotes --show-disabled --json`: the names of the sources that can be asked. Flatpak passes over what comes from any
+/// other without a word, so an entry that is not understood is an error here.
+pub fn parse_sources(output: &[u8]) -> Result<BTreeSet<String>, Error> {
+    let odd = || Error::other("Flatpak's list of sources is not understood");
+    if output.trim_ascii().is_empty() {
+        return Err(odd());
+    }
+    let mut working = BTreeSet::new();
+    for entry in parse_entries(output)? {
+        let fields = ["name", "url", "options"].map(|key| entry[key].as_str());
+        let [Some(_), Some(url), Some(options)] = fields else {
+            return Err(odd());
+        };
+        let disabled = options.split(',').any(|option| option.trim() == "disabled");
+        if !disabled && !["", "-"].contains(&url.trim()) {
+            working.insert(text(&entry, "name"));
+        }
+    }
+    Ok(working)
 }
 
 /// `remote-ls --updates --all --json`.

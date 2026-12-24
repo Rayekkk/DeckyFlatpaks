@@ -231,6 +231,21 @@ printf 'Updating 1/1\342'; sleep 0.1; printf '\200\246 50%%\nUpdating 1/1… 100
     }
 
     #[test]
+    fn the_sources_are_read_with_those_switched_off() {
+        let folder = Folder::new("sources");
+        for scope in Scope::ALL {
+            let script = format!(
+                r#"[ "$*" = "remotes --{} --show-disabled --columns=name,url,options --json" ] || exit 1
+echo '[{{"name":"lab","url":"https://x.org/","options":""}},{{"name":"off","url":"https://x.org/","options":"disabled"}}]'"#,
+                scope.as_str()
+            );
+            let sources = block_on(console(&folder, &script).sources(scope)).unwrap();
+            assert_eq!(sources, BTreeSet::from(["lab".to_owned()]));
+        }
+        assert!(block_on(console(&folder, "exit 1").sources(Scope::User)).is_err());
+    }
+
+    #[test]
     fn versions_come_from_a_fresh_catalogue_or_not_at_all() {
         let folder = Folder::new("fresh");
         let run = |refresh: &str, scope| {

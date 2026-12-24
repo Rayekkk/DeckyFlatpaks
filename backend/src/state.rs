@@ -128,13 +128,23 @@ pub struct Addon {
     pub size: u64,
 }
 
-/// An installed app, for the list of apps to skip.
+/// Something installed, by its name: an app of the list to skip, or what has no working source.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Known {
     pub key: String,
     pub id: String,
     pub name: String,
+}
+
+impl Known {
+    fn new(scope: Scope, i: &Installed) -> Self {
+        Self {
+            key: app_key(scope, &i.full_ref()),
+            id: i.id.clone(),
+            name: i.name.clone(),
+        }
+    }
 }
 
 /// What a check found in one installation.
@@ -146,6 +156,8 @@ pub struct Found {
     pub installed: Vec<Known>,
     /// The names of the add-ons Flatpak was told to hold back.
     pub held: Vec<String>,
+    /// What comes from no working source, so nobody can say whether it has an update. Not a problem: it may stay so.
+    pub unreachable: Vec<Known>,
     /// What could not be checked, and why.
     pub problems: Vec<String>,
 }
@@ -431,15 +443,37 @@ pub fn assemble(
     found
         .addons
         .sort_by_key(|a| (name(&a.name), a.full_ref.clone()));
-    found.installed = apps
+    found.installed = apps.iter().map(|i| Known::new(scope, i)).collect();
+    found
+}
+
+/// The installed items whose source is not among the working `sources`. Left out: what has an update all the same, and the
+/// parts of an app that is named itself.
+pub fn unreachable(
+    scope: Scope,
+    installed: &[Installed],
+    sources: &BTreeSet<String>,
+    plan: &Plan,
+) -> Vec<Known> {
+    let lost: Vec<&Installed> = installed
         .iter()
-        .map(|i| Known {
-            key: app_key(scope, &i.full_ref()),
-            id: i.id.clone(),
-            name: i.name.clone(),
+        .filter(|i| !sources.contains(&i.origin))
+        .filter(|i| {
+            let planned = |step: &Step| installed_for(installed, step) == Some(i);
+            !plan.steps.iter().any(planned)
         })
         .collect();
-    found
+    let part = |i: &Installed| lost.iter().any(|app| app.app && part_of(&i.id, &app.id));
+    let mut named: Vec<Known> = lost
+        .iter()
+        .filter(|i| i.app || !part(i))
+        .map(|i| Known::new(scope, i))
+        .collect();
+    named.sort_by_key(|known| {
+        let addon = parse_key(&known.key).is_none();
+        (addon, known.name.to_lowercase(), known.key.clone())
+    });
+    named
 }
 
 /// Joins the plans of several refs into one: a runtime two apps need is in both.

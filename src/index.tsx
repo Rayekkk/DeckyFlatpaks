@@ -6,7 +6,7 @@ import { AboutPage, UpdateBanner, UpdateChannel, UpdateCheck, UpdateController, 
 import { ActionButton, colors, confirmAction, Icon, infoRow, notify, PageHeader, PageShell, SectionLink, Select, statusPlaceholder, Switch, useKeptState } from "@rayek/deckykit/frontend/ui";
 import { FC, ReactNode, useEffect, useRef, useState } from "react";
 import { App, NAME, State, Store, View } from "./store";
-import { addonItems, appLine, appName, change, INTERVALS, jobLine, names, ready, size, status, total, upTo } from "./text";
+import { addonItems, appLine, appName, change, INTERVALS, jobLine, names, ready, size, status, total, unreachable, upTo } from "./text";
 
 declare const __PLUGIN_VERSION__: string;  // plugin.json's version, put in place by rollup.config.js
 
@@ -87,12 +87,13 @@ const Main: FC<Props & { left: string; open(page: Page): void }> = ({ store, vie
       {state.problems.map(problem => <div key={problem}>{!state.error && infoRow(warn("Not checked"), problem)}</div>)}
     </PanelSection>
     <Results state={state} />
-    {!!(state.apps.length || parts.length || state.held_addons.length) && <PanelSection title="Available">
+    {!!(state.apps.length || parts.length || state.held_addons.length || state.unreachable.length) && <PanelSection title="Available">
       {state.apps.map(app => <SectionLink key={app.key} title={appName(app)} icon={BoxIcon} description={appLine(app)}
         focus={back === app.key && visible} onOpen={() => open({ at: "app", key: app.key, name: appName(app) })} />)}
       {!!parts.length && <SectionLink title="Add-ons" icon={PartsIcon} focus={back === "addons" && visible}
         description={`${parts.length} · ${upTo(total(parts))}`} onOpen={() => open({ at: "addons" })} />}
       {!!state.held_addons.length && infoRow("Add-ons held back in Flatpak", names(state.held_addons))}
+      {!!state.unreachable.length && infoRow("Cannot be checked", unreachable(state))}
     </PanelSection>}
     <PanelSection title="More">
       <SectionLink title="Settings" icon={GearIcon} focus={back === "settings" && visible} onOpen={() => open({ at: "settings" })}
@@ -117,6 +118,7 @@ const AppPage: FC<Props & { page: { key: string; name: string } }> = ({ store, v
       {app ? infoRow("Update", [change(app), upTo(app.size)].filter(Boolean).join(" · "))
         : !known?.installed ? infoRow("Not installed any more")
         : done?.ok ? infoRow("Up to date", done.restart ? "Restart the app to use the new version." : undefined)
+        : state.unreachable.some(item => item.key === page.key) ? infoRow("Not known", "It has no working source.")
         : unsure ? infoRow(warn("Not known"), "Not everything was checked. The main page says why.")
         : !failed && infoRow("Up to date")}
       {app?.held && infoRow("Held back in Flatpak", "This console's Flatpak settings say not to update it (flatpak mask).")}
@@ -145,7 +147,8 @@ const AddonsPage: FC<Props> = ({ store, view, state }) => <>
     {!state.job && state.results.filter(r => !r.ok && r.key.endsWith(":addons")).map(r =>
       <div key={r.key}>{infoRow(warn(`Not updated: ${r.name}`), r.error)}</div>)}
     {!state.addons.length && (state.error || state.problems.length
-      ? infoRow(warn("Not known"), "Not everything was checked. The main page says why.") : infoRow("Up to date"))}
+      ? infoRow(warn("Not known"), "Not everything was checked. The main page says why.")
+      : infoRow(state.unreachable.some(item => item.key.includes(":runtime/")) ? "Nothing else to update" : "Up to date"))}
   </PanelSection>
   {state.addons.map(group => <PanelSection key={group.key}
     title={state.addons.length > 1 ? group.scope === "system" ? "System installation" : "User installation" : undefined}>

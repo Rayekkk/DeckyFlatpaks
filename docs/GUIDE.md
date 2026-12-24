@@ -63,7 +63,8 @@ The last row of the panel: the version, the license, Rayek's store and [updates 
 | "Its list of changes does not look right, so it was left alone." | The app's source gives Flatpak names that imitate its own output. The plugin does not agree to such an update |
 | "Not in place: …" | These add-ons were not updated, the others were. The reason is next to them |
 | "… is missing. …" | A shared part is not installed and the plugin cannot tell which runtime brings it. Updating in Discover in Desktop Mode installs it |
-| "Not known" | The last check did not reach everything, so the plugin does not say that the app is up to date. The main page has the reason |
+| "Cannot be checked" | These apps or add-ons come from a source that was removed, is switched off or has no address, so nobody can say whether there is a new version. They still work. To get updates, turn the source on or add it again in Desktop Mode, or install the app from another source |
+| "Not known" | The last check did not reach everything, or the app has no working source, so the plugin does not say that the app is up to date. The main page has the reason |
 | "There is not enough free space. …" | Free some space, for example with **Unused add-ons**, and try again. The old version still works |
 | "The download failed. …" | Check the network and update again. What was already downloaded is used |
 | "It is updated, but not all of its add-ons are. …" | The app works in its new version. Update again later |
@@ -109,7 +110,7 @@ The plugin asks Flatpak and shows its answers. It has no list of apps of its own
 
 - **What is waiting** comes from the plan that `flatpak update` makes before it asks for confirmation. The plugin answers "no" there, so a check changes no app. Only this plan has everything: translations, new runtimes and new permissions. The numbers of new versions come from the catalogue of each source, which a check refreshes first when there is something to update.
 - **An update** is the same command, answered with "yes" when the plan asks for nothing you have not seen. Afterwards the plugin compares what is installed instead of trusting the exit code.
-- **A source that does not answer** makes Flatpak say that there is nothing to update. The plugin looks for its warning, so it can tell the two apart.
+- **A source that does not answer** makes Flatpak say that there is nothing to update. The plugin looks for its warning, so it can tell the two apart. Flatpak passes over apps whose source was removed or switched off, so the plugin compares them with the list of sources.
 - **Names of permissions** come from the app itself, and Flatpak prints them as they are. What the plugin cannot read for certain counts as a new permission.
 - **Unused add-ons** come from Flatpak's own list, which also counts the apps in your user installation.
 

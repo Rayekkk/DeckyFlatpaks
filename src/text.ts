@@ -64,8 +64,14 @@ export const status = (state: State): { title: string; text: string; warn?: bool
   }
   if (what) return { title: what, text: join(upTo(bytes), checkedLine(state)).replace(/^u/, "U") };
   if (state.problems.length) return { title: "Not everything was checked", text: `No updates in the rest. ${state.checked_at ? `Last full check: ${ago(state.now - state.checked_at)}.` : ""}`.trim(), warn: true };
-  const left = state.apps.length + state.held_addons.length;
+  const left = state.apps.length + state.held_addons.length + state.unreachable.length;
   return { title: left ? "Nothing else to update" : "Everything is up to date", text: checkedLine(state) };
+};
+
+/** What nobody can check, in one line. */
+export const unreachable = (state: State): string => {
+  const list = [...new Set(state.unreachable.map(item => item.name))];  // two branches of one add-on have one name
+  return `${names(list)}. ${list.length === 1 ? "It has" : "They have"} no working source.`;
 };
 
 export const jobLine = (state: State): { title: string; text: string } => {
