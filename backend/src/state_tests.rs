@@ -29,7 +29,11 @@ fn offer(i: &Installed, version: &str) -> Offer {
 }
 
 fn row(id: &str, branch: &str, op: char, mb: u32) -> String {
-    format!(" 1.\t   \t{id}\t{branch}\t{op}\tlab\t< {mb}\u{a0}MB\n")
+    let source = match op {
+        'r' => String::new(),
+        _ => format!("\tlab\t< {mb}\u{a0}MB"),
+    };
+    format!(" 1.\t   \t{id}\t{branch}\t{op}{source}\n")
 }
 
 #[test]

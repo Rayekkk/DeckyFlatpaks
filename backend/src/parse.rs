@@ -312,26 +312,27 @@ fn row_number(line: &str) -> Option<usize> {
 }
 
 /// ` 1.\t   \t<id>\t[<arch>\t]<branch>\t<op>\t<source>\t< 307.5 kB (partial)`; a removal ends after its op.
+///
+/// The number of cells tells where the op is: a branch may be called `u` as well.
 fn parse_step(line: &str) -> Option<Step> {
     let cells: Vec<&str> = line.split('\t').map(str::trim).collect();
-    let op = |cell: Option<&&str>| match *cell? {
-        "i" => Some(Op::Install),
-        "u" => Some(Op::Update),
-        "r" => Some(Op::Remove),
-        _ => None,
+    let (id, arch, branch, op, size) = match cells[..] {
+        [_, _, id, branch, op @ "r"] => (id, None, branch, op, ""),
+        [_, _, id, arch, branch, op @ "r"] => (id, Some(arch), branch, op, ""),
+        [_, _, id, branch, op @ ("i" | "u"), _, size] => (id, None, branch, op, size),
+        [_, _, id, arch, branch, op @ ("i" | "u"), _, size] => (id, Some(arch), branch, op, size),
+        _ => return None,
     };
-    let (arch, at) = match op(cells.get(4)) {
-        Some(_) => (None, 4),
-        None => (Some((*cells.get(3)?).to_owned()), 5),
-    };
-    let (id, branch) = (*cells.get(2)?, *cells.get(at - 1)?);
-    let more = cells.iter().skip(at + 3).any(|cell| !cell.is_empty());
-    (plain(id) && plain(branch) && !more).then_some(Step {
-        op: op(cells.get(at))?,
+    (plain(id) && plain(branch)).then(|| Step {
+        op: match op {
+            "i" => Op::Install,
+            "u" => Op::Update,
+            _ => Op::Remove,
+        },
         id: id.to_owned(),
-        arch,
+        arch: arch.map(str::to_owned),
         branch: branch.to_owned(),
-        size: cells.get(at + 2).map_or(0, |cell| parse_size(cell)),
+        size: parse_size(size),
     })
 }
 

@@ -131,6 +131,45 @@ fn another_architecture_has_a_cell_of_its_own() {
 }
 
 #[test]
+fn a_branch_named_like_an_operation_is_a_branch() {
+    for branch in ["i", "u", "r"] {
+        for arch in [None, Some("i386")] {
+            let cell = arch.map(|arch| format!("{arch}\t")).unwrap_or_default();
+            let start = format!(" 1.\t   \tio.x.A\t{cell}{branch}");
+            for (end, op, size) in [
+                ("r", Op::Remove, 0),
+                ("u\tlab\t< 1.0\u{a0}MB", Op::Update, 1_000_000),
+                ("i\tr\t< 1.0\u{a0}MB", Op::Install, 1_000_000),
+            ] {
+                let row = format!("{start}\t{end}");
+                let step = Step {
+                    op,
+                    id: "io.x.A".into(),
+                    arch: arch.map(str::to_owned),
+                    branch: branch.into(),
+                    size,
+                };
+                assert_eq!(parse_step(&row), Some(step), "{row:?}");
+            }
+        }
+    }
+    // an operation with the cells of another one, or cells Flatpak does not print
+    for end in [
+        "stable\tu",
+        "stable\tu\tlab",
+        "i386\tstable\tu",
+        "stable\tr\tlab\t< 1.0\u{a0}MB",
+        "i386\tstable\tr\tlab\t< 1.0\u{a0}MB",
+        "i386\tstable\tu\tlab\t< 1.0\u{a0}MB\tx",
+        "stable\tr\t",
+        "r",
+    ] {
+        let row = format!(" 1.\t   \tio.x.A\t{end}");
+        assert_eq!(parse_step(&row), None, "{row:?}");
+    }
+}
+
+#[test]
 fn a_replaced_app_is_known() {
     let text = "\nInfo: app io.dfp.Three branch stable is end-of-life, in favor of io.dfp.Four branch stable\nReplace? [Y/n]: ";
     assert_eq!(parse_plan(text).replaced["io.dfp.Three"], "io.dfp.Four");
