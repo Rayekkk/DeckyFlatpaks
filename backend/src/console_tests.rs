@@ -177,6 +177,20 @@ printf 'Updating 1/1\342'; sleep 0.1; printf '\200\246 50%%\nUpdating 1/1… 100
     }
 
     #[test]
+    fn a_process_left_behind_does_not_hold_the_end() {
+        let folder = Folder::new("behind");
+        let system = console(
+            &folder,
+            "echo 'Nothing to update.'; echo late >&2; sleep 20 </dev/null >/dev/null &",
+        );
+        let started = std::time::Instant::now();
+        let outcome = block_on(system.update(Scope::User, &[], &mut Look)).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(15));
+        assert!(outcome.understood);
+        assert_eq!(outcome.errors, "late\n");
+    }
+
+    #[test]
     fn a_text_that_only_looks_like_a_question_gets_no_answer() {
         let folder = Folder::new("forged");
         let row = r"printf ' 1.\t \tio.x.One\tstable\tu\tlab\t1 MB\n'";

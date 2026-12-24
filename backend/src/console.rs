@@ -179,6 +179,7 @@ fn online_in(proc: &std::path::Path) -> bool {
 
 #[cfg(unix)]
 mod run {
+    use std::cell::RefCell;
     use std::collections::BTreeSet;
     use std::fs::File;
     use std::io::Write;
@@ -186,6 +187,7 @@ mod run {
     use std::os::unix::fs::MetadataExt;
     use std::path::PathBuf;
     use std::process::Stdio;
+    use std::rc::Rc;
     use std::time::Duration;
 
     use dk::Error;
@@ -209,7 +211,7 @@ mod run {
 
     /// Longest wait for an answer that needs no or little network.
     const READ: Duration = Duration::from_secs(120);
-    /// How long a stopped `flatpak` gets to end by itself.
+    /// How long a stopped `flatpak` gets to end by itself, and the last of its warnings to come.
     const END: Duration = Duration::from_secs(5);
     /// More than Flatpak ever prints before it asks; a list this long is not taken.
     const MOST: usize = 16 * 1024 * 1024;
@@ -316,19 +318,22 @@ mod run {
             command.args(args);
             let mut child = command.spawn().map_err(started)?;
             let (out, err) = (child.stdout.take(), child.stderr.take());
+            let (printed, errors) = (RefCell::default(), RefCell::default());
             let ended = timeout(READ, async {
-                let (out, err) = tokio::join!(drain(out), drain(err));
-                (out, err, child.wait().await)
+                tokio::join!(drain(out, &printed), drain(err, &errors));
+                child.wait().await
             })
             .await;
-            let Ok((out, err, status)) = ended else {
+            let Ok(status) = ended else {
                 stop(&mut child).await;
                 return Err(Error::other(format!("flatpak {} took too long", args[0])));
             };
             if !status?.success() {
-                return Err(Error::other(String::from_utf8_lossy(&err).into_owned()));
+                return Err(Error::other(
+                    String::from_utf8_lossy(&errors.take()).into_owned(),
+                ));
             }
-            Ok(out)
+            Ok(printed.take())
         }
 
         /// Runs `args` on a pseudo terminal and answers its questions.
@@ -351,7 +356,9 @@ mod run {
                 .stdout(Stdio::from(theirs));
             let mut child = command.spawn().map_err(started)?;
             drop(command); // with our copies of its side open the terminal would never end
-            let errors = tokio::task::spawn_local(drain(child.stderr.take()));
+            let errors = Rc::new(RefCell::default());
+            let (stderr, kept) = (child.stderr.take(), errors.clone());
+            let mut drained = tokio::task::spawn_local(async move { drain(stderr, &kept).await });
 
             let mut outcome = Outcome::default();
             let mut agreed = false;
@@ -444,8 +451,11 @@ mod run {
                 outcome.understood = !has_foreign_words(&text) || status.success();
             }
             outcome.finished = agreed && status.success();
-            let errors = errors.await.unwrap_or_default();
-            outcome.errors = String::from_utf8_lossy(&errors).into_owned();
+            // a process it left behind may hold the pipe open: what has come until then is all it said
+            if timeout(END, &mut drained).await.is_err() {
+                drained.abort();
+            }
+            outcome.errors = String::from_utf8_lossy(&errors.take()).into_owned();
             if garbled {
                 outcome.errors.insert_str(0, &format!("{GARBLED}\n"));
             }
@@ -495,15 +505,14 @@ mod run {
     }
 
     /// Everything a pipe gives, but at most `MOST` of it kept: a full pipe would stop the program.
-    async fn drain(pipe: Option<impl AsyncRead + Unpin>) -> Vec<u8> {
-        let mut kept = vec![];
-        let Some(mut pipe) = pipe else { return kept };
+    async fn drain(pipe: Option<impl AsyncRead + Unpin>, kept: &RefCell<Vec<u8>>) {
+        let Some(mut pipe) = pipe else { return };
         let mut buffer = [0; 16 * 1024];
         while let Ok(read @ 1..) = pipe.read(&mut buffer).await {
+            let mut kept = kept.borrow_mut();
             let room = MOST - kept.len();
             kept.extend_from_slice(&buffer[..read.min(room)]);
         }
-        kept
     }
 
     /// SIGTERM first, so that `flatpak` removes its unfinished download.
