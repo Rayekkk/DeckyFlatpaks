@@ -33,6 +33,7 @@
     "typescript": "^6.0.3"
   },
   "decky": {
+    "folder": "DeckyFlatpaks",
     "files": ["main.py", "plugin.json", "package.json", "CHANGELOG.md", "LICENSE", "ADDITIONAL-TERMS.md", "NOTICE", "dist", "bin"],
     "flags": ["root"],
     "python": ["3.14"]

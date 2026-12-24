@@ -72,10 +72,10 @@ The last row of the panel: the version, the license, Rayek's store and [updates 
 | "Something else is still running. …" | One thing runs at a time. Wait for the check or the update to end |
 | "Flatpak is not installed on this console." | The plugin needs the system's `flatpak` |
 | "The change could not be saved: …" | Make free space and try again. The setting stays as it was |
-| "Settings could not be read. The existing file was kept." | Make `~/homebrew/settings/Decky Flatpaks/settings.json` readable again and restart Decky. Until then the panel shows the defaults |
+| "Settings could not be read. The existing file was kept." | Make `~/homebrew/settings/DeckyFlatpaks/settings.json` readable again and restart Decky. Until then the panel shows the defaults |
 | "Decky Flatpaks unavailable" | Press **Try again** or restart Decky. **Updates** under it still works |
 
-**Reporting a problem:** [open an issue](https://github.com/Rayekkk/DeckyFlatpaks/issues) with your device, SteamOS version, plugin version and the newest file from `~/homebrew/logs/Decky Flatpaks/`.
+**Reporting a problem:** [open an issue](https://github.com/Rayekkk/DeckyFlatpaks/issues) with your device, SteamOS version, plugin version and the newest file from `~/homebrew/logs/DeckyFlatpaks/`.
 
 ## Updates
 

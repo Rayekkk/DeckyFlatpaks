@@ -1084,3 +1084,9 @@ fn a_failed_addon_is_not_tried_again_because_another_one_succeeded() {
         (count, 0)
     );
 }
+
+#[test]
+fn the_release_is_packed_under_the_name_the_updater_looks_for() {
+    let package: Value = serde_json::from_str(include_str!("../../package.json")).unwrap();
+    assert_eq!(package["decky"]["folder"], FOLDER);
+}

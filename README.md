@@ -55,7 +55,7 @@ Not checked yet: other handhelds, ARM devices, older versions of Flatpak, a cons
 ### Updating and uninstalling
 
 - **Update:** open **About → Check for updates** and choose **Update to &lt;version&gt;**. Nothing is installed without your confirmation. Your settings stay.
-- **Uninstall:** remove Decky Flatpaks in **Decky Settings → Plugins**. Your apps stay as they are. The settings stay in `~/homebrew/settings/Decky Flatpaks/` and the last check in `~/homebrew/data/Decky Flatpaks/`; delete both folders to remove them too.
+- **Uninstall:** remove Decky Flatpaks in **Decky Settings → Plugins**. Your apps stay as they are. The settings stay in `~/homebrew/settings/DeckyFlatpaks/` and the last check in `~/homebrew/data/DeckyFlatpaks/`; delete both folders to remove them too.
 
 ## Quick start
 
