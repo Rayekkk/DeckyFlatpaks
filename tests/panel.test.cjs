@@ -82,7 +82,7 @@ test('Update all takes apps and add-ons, without skipped, held and replaced ones
   const p = await open({ apps, addons: [addons] });
   assert.ok(find(p.panel(), 'Field', '1 app update · 1 add-on update'));
   await p.press('Update all');
-  assert.deepEqual(p.sent('update'), [[[app('One').key, 'system:addons'], false]]);
+  assert.deepEqual(p.sent('update'), [[[app('One').key, 'system:addons'], null]]);
 });
 
 test('new permissions are agreed to before the update', async () => {
@@ -90,10 +90,15 @@ test('new permissions are agreed to before the update', async () => {
   await p.press('Update all');
   assert.deepEqual(p.sent('update'), []);
   const shown = JSON.stringify(p.h.modal);
+  // a check meanwhile finds more: only what the window shows is agreed to
+  p.answers.state = { apps: [app('One', { permissions: ['network', 'devices'] }), app('Two', { permissions: ['network'] })] };
+  p.h.emit('changed');
+  await settle();
+  p.panel();
   assert.ok(shown.includes('Allow new permissions for One?') && shown.includes('file access: home') && shown.includes('Allow and update'));
   all(p.h.modal).find(n => n.props?.onOK).props.onOK();
   await settle();
-  assert.deepEqual(p.sent('update'), [[[app('One').key, app('Two').key], true]]);
+  assert.deepEqual(p.sent('update'), [[[app('One').key, app('Two').key], { [app('One').key]: ['network', 'file access: home'] }]]);
 });
 
 test('an app page shows what it asks for and updates only that app', async () => {
@@ -101,7 +106,7 @@ test('an app page shows what it asks for and updates only that app', async () =>
   p.enter('One');
   assert.ok(p.text().includes('1.0 → 1.1') && p.text().includes('Asks for new permissions'));
   await p.press('Allow and update');
-  assert.deepEqual(p.sent('update'), [[[app('One').key], true]]);
+  assert.deepEqual(p.sent('update'), [[[app('One').key], { [app('One').key]: ['network'] }]]);
   const toggle = find(p.panel(), 'ToggleField', 'Skip this app');
   void toggle.props.onChange(true);
   p.panel();

@@ -306,8 +306,13 @@ impl Test {
             self.idle().await;
         });
     }
-    fn update(&self, keys: &[&str], accepted: bool) -> Result<Value, Error> {
+    fn update(&self, keys: &[&str]) -> Result<Value, Error> {
+        self.accept(keys, None)
+    }
+    /// With what the window showed for each entry.
+    fn accept(&self, keys: &[&str], accepted: Option<Value>) -> Result<Value, Error> {
         let keys = keys.iter().map(|key| (*key).to_owned()).collect();
+        let accepted = accepted.map(|shown| serde_json::from_value(shown).unwrap());
         self.run(async {
             let answer = self.service.clone().update((keys, accepted)).await;
             self.idle().await;
@@ -481,7 +486,7 @@ fn what_had_no_answer_is_not_updated() {
     t.fake.refs.borrow_mut().push((Scope::System, other));
     t.check();
     t.fake.with("io.x.Other", |r| r.silent = true);
-    t.update(&[ADDONS], false).unwrap();
+    t.update(&[ADDONS]).unwrap();
     let state = t.state();
     let result = &state["results"][0];
     assert_eq!(result["ok"], false);
@@ -503,7 +508,7 @@ fn a_stopped_queue_stays_stopped_until_the_next_check() {
     t.run(async {
         let me = &t.service;
         let keys = vec![key("io.x.One"), key("io.x.Two"), ADDONS.into()];
-        me.clone().update((keys, false)).await.unwrap();
+        me.clone().update((keys, None)).await.unwrap();
         while me.job.borrow().as_ref().is_none_or(|j| j.percent.is_none()) {
             tokio::task::yield_now().await;
         }
@@ -605,7 +610,7 @@ fn addons_of_both_installations_have_their_own_names() {
     let mine = a_ref(false, "io.x.Codecs", true);
     t.fake.refs.borrow_mut().push((Scope::User, mine));
     t.check();
-    t.update(&[ADDONS, "user:addons"], false).unwrap();
+    t.update(&[ADDONS, "user:addons"]).unwrap();
     assert_eq!(t.names("results"), ["Add-ons (system)", "Add-ons (user)"]);
 }
 
@@ -617,7 +622,7 @@ fn updates_go_one_by_one_and_a_failure_stops_nothing() {
         r.fails = "Not enough disk space to complete this operation".into()
     });
     t.fake.running.borrow_mut().insert("io.x.Two".into());
-    t.update(&[&key("io.x.One"), &key("io.x.Two"), ADDONS], false)
+    t.update(&[&key("io.x.One"), &key("io.x.Two"), ADDONS])
         .unwrap();
     assert_eq!(
         *t.fake.updated.borrow(),
@@ -685,26 +690,40 @@ fn an_update_flatpak_only_claims_is_a_failure() {
 #[test]
 fn new_permissions_need_the_users_yes_and_no_more_than_they_saw() {
     let t = Test::new("permissions");
+    let (one, two) = (key("io.x.One"), key("io.x.Two"));
+    let error = |at: usize| {
+        t.state()["results"][at]["error"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
     t.fake
         .with("io.x.One", |r| r.permissions = vec!["network".into()]);
     t.check();
     assert_eq!(t.state()["apps"][0]["permissions"], json!(["network"]));
-    t.update(&[&key("io.x.One")], false).unwrap();
+    t.update(&[&one]).unwrap();
     assert_eq!(t.fake.commit("io.x.One"), "old");
+    assert!(error(0).contains("on its own page"));
+    // the window stays open while a check finds that both want more
     t.fake
         .with("io.x.One", |r| r.permissions.push("home".into()));
-    t.service.checked.borrow_mut().system.apps[0].permissions = vec!["network".into()];
-    t.update(&[&key("io.x.One")], true).unwrap();
+    t.fake
+        .with("io.x.Two", |r| r.permissions = vec!["devices".into()]);
+    t.check();
+    t.accept(&[&one, &two], Some(json!({one.clone(): ["network"]})))
+        .unwrap();
     assert_eq!(t.fake.commit("io.x.One"), "old");
-    assert!(
-        t.state()["results"][0]["error"]
-            .as_str()
-            .unwrap()
-            .contains("more permissions")
-    );
-    // the check after it shows both now
-    t.update(&[&key("io.x.One")], true).unwrap();
+    assert!(error(0).contains("more permissions"));
+    assert_eq!(t.fake.commit("io.x.Two"), "old");
+    assert!(error(1).contains("on its own page"));
+    // what was shown for one app counts for no other
+    let shown = json!({one.clone(): ["network", "home", "devices"], two.clone(): []});
+    t.accept(&[&one, &two], Some(shown)).unwrap();
     assert_eq!(t.fake.commit("io.x.One"), "new");
+    assert_eq!(t.fake.commit("io.x.Two"), "old");
+    // nor for an entry that is not updated
+    let other = t.accept(&[&two], Some(json!({one: ["network"]})));
+    assert_eq!(other.unwrap_err().message(), GONE);
 }
 
 #[test]
@@ -722,7 +741,7 @@ fn a_replaced_or_held_app_is_left_alone() {
         (Some("io.x.Next"), Some(true))
     );
     assert_eq!(t.service.queue(|_| true), [ADDONS]);
-    t.update(&[&key("io.x.One")], true).unwrap();
+    t.update(&[&key("io.x.One")]).unwrap();
     assert_eq!(t.fake.commit("io.x.One"), "old");
 }
 
@@ -736,13 +755,13 @@ fn only_entries_of_the_list_are_updated() {
         "--force",
         "",
     ] {
-        assert_eq!(t.update(&[bad], true).unwrap_err().message(), GONE);
+        assert_eq!(t.update(&[bad]).unwrap_err().message(), GONE);
     }
-    assert!(t.update(&[], true).is_err());
+    assert!(t.update(&[]).is_err());
     assert!(t.fake.updated.borrow().is_empty());
     // gone since the check
     t.fake.refs.borrow_mut().remove(0);
-    t.update(&[&key("io.x.One")], true).unwrap();
+    t.update(&[&key("io.x.One")]).unwrap();
     assert!(
         t.state()["results"][0]["error"]
             .as_str()
@@ -758,7 +777,7 @@ fn one_operation_at_a_time_and_a_queue_stops_after_its_item() {
     t.run(async {
         let me = &t.service;
         me.clone()
-            .update((vec![key("io.x.One"), key("io.x.Two")], false))
+            .update((vec![key("io.x.One"), key("io.x.Two")], None))
             .await
             .unwrap();
         // One has started

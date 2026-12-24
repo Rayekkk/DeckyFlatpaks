@@ -52,7 +52,7 @@ fn plugin<C: Console + 'static>(service: Rc<Service<C>>, ready: Ready) -> Plugin
             &rpc,
             "update",
             &["keys"],
-            &[("accepted", json!(false))],
+            &[("accepted", json!(null))],
             on(&service, Service::update),
         )
         .rpc(

@@ -41,7 +41,9 @@ type Answer = Result<State> & { removed?: number; freed?: number };
 
 const getState = callable<[], Answer>("get_state");
 const check = callable<[soft: boolean], Answer>("check");
-const update = callable<[keys: string[], accepted: boolean], Answer>("update");
+/** Key of an app: the new permissions that were on the screen when the user agreed. */
+export type Accepted = Record<string, string[]>;
+const update = callable<[keys: string[], accepted: Accepted | null], Answer>("update");
 const stopQueue = callable<[], Answer>("stop_queue");
 const setOption = callable<[name: string, value: number | boolean], Answer>("set_option");
 const setSkipped = callable<[key: string, on: boolean], Answer>("set_skipped");
@@ -145,7 +147,7 @@ export class Store {
     if (this.view.state) await this.take(check(true));
   }
   check = () => this.ask("check", check(false));
-  update = (keys: string[], accepted: boolean) => this.ask("update", update(keys, accepted));
+  update = (keys: string[], accepted: Accepted | null) => this.ask("update", update(keys, accepted));
   stopQueue = () => this.ask("update", stopQueue());
   setOption = (name: string, value: number | boolean) => this.ask(name, setOption(name, value));
   setSkipped = (key: string, on: boolean) => this.ask(key, setSkipped(key, on));

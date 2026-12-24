@@ -116,13 +116,15 @@ impl<C> Drop for Running<'_, C> {
     }
 }
 
-/// Agrees to a plan that asks for no more than the user saw.
+/// Key of an entry: the new permissions the user saw for it and agreed to.
+type Accepted = BTreeMap<String, Vec<String>>;
+
+/// Agrees to a plan that asks for no more than the user agreed to.
 struct Consent<'a> {
     id: &'a str,
     name: &'a str,
-    /// The permissions the user saw, and whether they accepted them.
-    shown: &'a [String],
-    accepted: bool,
+    /// The permissions the user agreed to; none when they were not asked.
+    accepted: &'a [String],
     refused: Option<String>,
     sizes: Vec<u64>,
     percent: u8,
@@ -134,15 +136,15 @@ impl Watcher for Consent<'_> {
         let wanted: Vec<&String> = plan.permissions.values().flatten().collect();
         self.refused = if let Some(new) = plan.replaced.get(self.id) {
             Some(format!("{} is replaced by {new}.", self.name))
-        } else if wanted.iter().any(|w| !self.shown.contains(w)) {
+        } else if wanted.iter().all(|w| self.accepted.contains(w)) {
+            None
+        } else if self.accepted.is_empty() {
+            Some("It asks for new permissions. Update it on its own page.".into())
+        } else {
             Some(
                 "It asks for more permissions than the list showed. Look at them and try again."
                     .into(),
             )
-        } else if !wanted.is_empty() && !self.accepted {
-            Some("It asks for new permissions. Update it on its own page.".into())
-        } else {
-            None
         };
         self.sizes = plan.steps.iter().map(|step| step.size).collect();
         if self.refused.is_none() {
@@ -702,7 +704,7 @@ impl<C: Console + 'static> Service<C> {
     }
 
     /// Updates `keys` one after another; one that fails does not stop the others. Whether any was started.
-    async fn run_queue(&self, keys: &[String], accepted: bool, auto: bool) -> bool {
+    async fn run_queue(&self, keys: &[String], accepted: &Accepted, auto: bool) -> bool {
         // now, while everything that needs telling apart is on the list
         let names: Vec<Option<String>> = keys.iter().map(|key| self.name_of(key)).collect();
         let mut started = false;
@@ -731,7 +733,8 @@ impl<C: Console + 'static> Service<C> {
                 job.percent = None;
             });
             let identities = self.identities(key);
-            let done = match self.update_one(key, &name, accepted).await {
+            let seen = accepted.get(key).map_or(&[][..], Vec::as_slice);
+            let done = match self.update_one(key, &name, seen).await {
                 Ok(restart) => {
                     self.forget(key);
                     Done {
@@ -785,26 +788,18 @@ impl<C: Console + 'static> Service<C> {
     }
 
     /// Updates one entry and looks whether it is really in place. The answer: its app has to be started again.
-    async fn update_one(&self, key: &str, name: &str, accepted: bool) -> Result<bool, Error> {
+    async fn update_one(&self, key: &str, name: &str, accepted: &[String]) -> Result<bool, Error> {
         let app = parse_key(key);
-        let (scope, refs, shown) = {
-            let checked = self.checked.borrow();
-            match app {
-                Some((scope, full_ref)) => {
-                    let known = checked.apps().find(|(_, app)| app.key == key);
-                    let shown = known
-                        .map(|(_, app)| app.permissions.clone())
-                        .unwrap_or_default();
-                    (scope, vec![full_ref.to_owned()], shown)
-                }
-                None => {
-                    let scope = Scope::ALL
-                        .into_iter()
-                        .find(|scope| key == addons_key(*scope));
-                    let scope = scope.ok_or_else(|| Error::refusal(GONE))?;
-                    let addons = checked.found(scope).addons.iter();
-                    (scope, addons.map(|a| a.full_ref.clone()).collect(), vec![])
-                }
+        let (scope, refs) = match app {
+            Some((scope, full_ref)) => (scope, vec![full_ref.to_owned()]),
+            None => {
+                let scope = Scope::ALL
+                    .into_iter()
+                    .find(|scope| key == addons_key(*scope));
+                let scope = scope.ok_or_else(|| Error::refusal(GONE))?;
+                let checked = self.checked.borrow();
+                let addons = checked.found(scope).addons.iter();
+                (scope, addons.map(|a| a.full_ref.clone()).collect())
             }
         };
         let before = self.console.list(scope).await?;
@@ -820,7 +815,6 @@ impl<C: Console + 'static> Service<C> {
         let mut consent = Consent {
             id: app.map_or("", |(_, full_ref)| id_of(full_ref)),
             name,
-            shown: &shown,
             accepted,
             refused: None,
             sizes: vec![],
@@ -891,7 +885,7 @@ impl<C: Console + 'static> Service<C> {
     }
 
     /// The whole of an update the user or the plugin started: the queue, a new check, and what to tell the user.
-    async fn update_and_check(&self, keys: &[String], accepted: bool, auto: bool) {
+    async fn update_and_check(&self, keys: &[String], accepted: &Accepted, auto: bool) {
         if !self.run_queue(keys, accepted, auto).await {
             return;
         }
@@ -997,7 +991,7 @@ impl<C: Console + 'static> Service<C> {
         let queue = self.automatic_queue();
         if !queue.is_empty() {
             self.change_job(|job| job.kind = Kind::Update);
-            self.update_and_check(&queue, false, true).await;
+            self.update_and_check(&queue, &Accepted::new(), true).await;
         }
         Ok(())
     }
@@ -1143,16 +1137,21 @@ impl<C: Console + 'static> Service<C> {
         answer
     }
 
-    /// `keys`: entries of the list. `accepted`: the user saw the new permissions and wants them.
+    /// `keys`: entries of the list. `accepted`: what the user agreed to, as it was on the screen then: a check may have
+    /// found more since.
     pub async fn update(
         self: Rc<Self>,
-        (keys, accepted): (Vec<String>, bool),
+        (keys, accepted): (Vec<String>, Option<Accepted>),
     ) -> Result<Value, Error> {
-        if keys.is_empty() || keys.iter().any(|key| self.name_of(key).is_none()) {
+        let accepted = accepted.unwrap_or_default();
+        if keys.is_empty()
+            || keys.iter().any(|key| self.name_of(key).is_none())
+            || accepted.keys().any(|key| !keys.contains(key))
+        {
             return Err(Error::refusal(GONE));
         }
         self.clone().spawn(Kind::Update, move |me| async move {
-            me.update_and_check(&keys, accepted, false).await;
+            me.update_and_check(&keys, &accepted, false).await;
         })
     }
 

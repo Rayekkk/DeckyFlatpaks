@@ -32,10 +32,12 @@ const InfoIcon = <><circle cx="12" cy="12" r="9" /><path d="M12 11v6m0-10h.01" /
  *  deliberate: the only question before an action that deletes nothing, because it gives an app more access. */
 const startUpdate = (store: Store, keys: string[], apps: App[], shown = false) => {
   const asking = apps.filter(app => app.permissions.length);
-  if (!asking.length || shown) return void store.update(keys, asking.length > 0);
+  // as shown now: a check while the window is open may find more
+  const accepted = asking.length ? Object.fromEntries(asking.map(app => [app.key, app.permissions])) : null;
+  if (!accepted || shown) return void store.update(keys, accepted);
   confirmAction(`Allow new permissions for ${names(asking.map(appName))}?`,
     <div style={{ whiteSpace: "pre-line" }}>{asking.map(app => `${appName(app)}: ${app.permissions.join(", ")}`).join("\n")}</div>,
-    "Allow and update", () => void store.update(keys, true));
+    "Allow and update", () => void store.update(keys, accepted));
 };
 
 const JobRow: FC<Props> = ({ store, state }) => {
@@ -142,7 +144,7 @@ const AddonsPage: FC<Props> = ({ store, view, state }) => <>
     {state.job?.kind === "update" ? <JobRow store={store} view={view} state={state} />
       : !!state.addons.length && <PanelSectionRow>
         <ActionButton disabled={!!state.job} description={view.refused.update && described("", view.refused.update)}
-          onClick={() => void store.update(state.addons.map(group => group.key), false)}>Update add-ons</ActionButton>
+          onClick={() => void store.update(state.addons.map(group => group.key), null)}>Update add-ons</ActionButton>
       </PanelSectionRow>}
     {!state.job && state.results.filter(r => !r.ok && r.key.endsWith(":addons")).map(r =>
       <div key={r.key}>{infoRow(warn(`Not updated: ${r.name}`), r.error)}</div>)}
