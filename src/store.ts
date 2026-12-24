@@ -11,12 +11,12 @@ export const NAME = "Decky Flatpaks";
 
 type Scope = "system" | "user";
 export type Item = { name: string; version: string; new_version: string; size: number };
-export type App = Item & { key: string; scope: Scope; both: boolean; id: string; permissions: string[]; replaced: string;
+export type App = Item & { key: string; scope: Scope; both: boolean; permissions: string[]; replaced: string;
   held: boolean; skipped: boolean };
 type Addons = { key: string; scope: Scope; items: Array<Item & { ref: string }> };
 type Known = { key: string; name: string; scope: Scope | null; both: boolean; skipped: boolean; installed: boolean };
 export type Job = { kind: "check" | "update" | "unused" | "remove"; key: string; name: string; index: number; total: number;
-  percent: number | null; stopping: boolean; auto: boolean };
+  percent: number | null; stopping: boolean };
 type Done = { key: string; name: string; ok: boolean; error: string; restart: boolean };
 export type Unused = { scope: Scope; id: string; branch: string; name: string; size: number };
 export type State = {

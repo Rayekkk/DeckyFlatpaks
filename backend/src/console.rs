@@ -631,7 +631,7 @@ impl Console for System {
         online_in(&self.proc)
     }
     fn exists(&self, _scope: Scope) -> bool {
-        self.system_dir.join(&self.program).is_dir() && self.user_dir().is_dir()
+        false
     }
     fn has_flatpak(&self) -> bool {
         false
@@ -668,7 +668,6 @@ impl Console for System {
 #[cfg(not(unix))]
 impl System {
     fn elsewhere(&self) -> Error {
-        let _ = (self.patience, self.silence, &self.extra);
         Error::new(NO_FLATPAK, "Flatpak runs on Linux only")
     }
 }

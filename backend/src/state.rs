@@ -253,6 +253,85 @@ fn part_of(id: &str, whole: &str) -> bool {
         .is_some_and(|rest| rest.starts_with('.'))
 }
 
+/// What a check knows about one installation, to describe its entries with.
+struct View<'a> {
+    scope: Scope,
+    plan: &'a Plan,
+    offers: &'a [Offer],
+}
+
+impl View<'_> {
+    fn offer(&self, full_ref: &str) -> Option<&Offer> {
+        self.offers.iter().find(|offer| offer.full_ref == full_ref)
+    }
+
+    /// The version and the commit an update brings; no version when it stays the same.
+    fn news(&self, i: &Installed, full_ref: &str) -> (String, String) {
+        let Some(offer) = self.offer(full_ref) else {
+            return Default::default();
+        };
+        let same = offer.version == i.version;
+        let version = if same { "" } else { &offer.version };
+        (version.to_owned(), offer.commit.clone())
+    }
+
+    fn app(&self, i: &Installed) -> App {
+        let full_ref = i.full_ref();
+        let (new_version, commit) = self.news(i, &full_ref);
+        let plan = self.plan;
+        App {
+            key: app_key(self.scope, &full_ref),
+            id: i.id.clone(),
+            name: i.name.clone(),
+            version: i.version.clone(),
+            new_version,
+            commit,
+            permissions: plan.permissions.get(&i.id).cloned().unwrap_or_default(),
+            replaced: plan.replaced.get(&i.id).cloned().unwrap_or_default(),
+            ..App::default()
+        }
+    }
+
+    fn addon(&self, i: &Installed, size: u64) -> Addon {
+        let full_ref = i.full_ref();
+        let (new_version, commit) = self.news(i, &full_ref);
+        Addon {
+            name: i.name.clone(),
+            version: i.version.clone(),
+            new_version,
+            commit,
+            size,
+            full_ref,
+        }
+    }
+
+    /// What has an update that is not in the plan is held back with `flatpak mask`.
+    fn add_held(&self, found: &mut Found, installed: &[Installed], unchecked: &[String]) {
+        let apps = || installed.iter().filter(|i| i.app);
+        let waits =
+            |full_ref: &String| self.offer(full_ref).is_some() && !unchecked.contains(full_ref);
+        for app in apps() {
+            let full_ref = app.full_ref();
+            let key = app_key(self.scope, &full_ref);
+            if waits(&full_ref) && !found.apps.iter().any(|a| a.key == key) {
+                found.apps.push(App {
+                    held: true,
+                    ..self.app(app)
+                });
+            }
+        }
+        for i in installed.iter().filter(|i| !i.app) {
+            let planned = |s: &Step| installed_for(installed, s) == Some(i);
+            if waits(&i.full_ref())
+                && !self.plan.steps.iter().any(planned)
+                && !apps().any(|app| part_of(&i.id, &app.id))
+            {
+                found.held.push(i.name.clone());
+            }
+        }
+    }
+}
+
 /// Sorts what Flatpak would do into apps and add-ons, as the user knows them.
 ///
 /// `offers` adds versions and builds, where the source gave them. `masks`: Flatpak was told to hold something back, so an
@@ -266,29 +345,10 @@ pub fn assemble(
     unchecked: &[String],
 ) -> Found {
     let mut found = Found::default();
-    let offer = |full_ref: &str| offers.iter().find(|offer| offer.full_ref == full_ref);
-    let new_version = |i: &Installed, offer: Option<&Offer>| {
-        let version = offer.map(|o| o.version.clone()).unwrap_or_default();
-        if version == i.version {
-            String::new()
-        } else {
-            version
-        }
-    };
-    let blank = |i: &Installed| {
-        let full_ref = i.full_ref();
-        let offer = offer(&full_ref);
-        App {
-            key: app_key(scope, &full_ref),
-            id: i.id.clone(),
-            name: i.name.clone(),
-            version: i.version.clone(),
-            new_version: new_version(i, offer),
-            commit: offer.map(|o| o.commit.clone()).unwrap_or_default(),
-            permissions: plan.permissions.get(&i.id).cloned().unwrap_or_default(),
-            replaced: plan.replaced.get(&i.id).cloned().unwrap_or_default(),
-            ..App::default()
-        }
+    let view = View {
+        scope,
+        plan,
+        offers,
     };
     let apps: Vec<&Installed> = installed.iter().filter(|i| i.app).collect();
     // the app a step belongs to: itself, its part, or the one that needs this new runtime (or a part of it)
@@ -308,30 +368,18 @@ pub fn assemble(
             needs.find(|(_, runtime)| step.id == *runtime || part_of(&step.id, runtime))?;
         apps.iter().find(|i| i.id == *app).copied()
     };
-    let addon = |i: &Installed, size: u64| {
-        let full_ref = i.full_ref();
-        let offer = offer(&full_ref);
-        Addon {
-            name: i.name.clone(),
-            version: i.version.clone(),
-            new_version: new_version(i, offer),
-            commit: offer.map(|o| o.commit.clone()).unwrap_or_default(),
-            size,
-            full_ref,
-        }
-    };
     let mut parts = vec![]; // new parts of the runtimes
     for step in plan.steps.iter().filter(|step| step.op != Op::Remove) {
         if let Some(app) = owner(step) {
             let key = app_key(scope, &app.full_ref());
             let at = found.apps.iter().position(|a| a.key == key);
             let at = at.unwrap_or_else(|| {
-                found.apps.push(blank(app));
+                found.apps.push(view.app(app));
                 found.apps.len() - 1
             });
             found.apps[at].size = found.apps[at].size.saturating_add(step.size);
         } else if let Some(i) = installed_for(installed, step) {
-            found.addons.push(addon(i, step.size));
+            found.addons.push(view.addon(i, step.size));
         } else {
             parts.push(step);
         }
@@ -362,7 +410,7 @@ pub fn assemble(
         if let Some(known) = known.find(|a| Some(&a.full_ref) == whole_ref.as_ref()) {
             known.size = known.size.saturating_add(step.size);
         } else if let Some(whole) = whole {
-            found.addons.push(addon(whole, step.size));
+            found.addons.push(view.addon(whole, step.size));
         } else if let Some(first) = found.addons.first_mut() {
             first.size = first.size.saturating_add(step.size);
         } else {
@@ -374,30 +422,7 @@ pub fn assemble(
         }
     }
     if masks {
-        for app in &apps {
-            let full_ref = app.full_ref();
-            let key = app_key(scope, &full_ref);
-            if offer(&full_ref).is_some()
-                && !unchecked.contains(&full_ref)
-                && !found.apps.iter().any(|a| a.key == key)
-            {
-                found.apps.push(App {
-                    held: true,
-                    ..blank(app)
-                });
-            }
-        }
-        for i in installed.iter().filter(|i| !i.app) {
-            let full_ref = i.full_ref();
-            let planned = |s: &Step| installed_for(installed, s) == Some(i);
-            if offer(&full_ref).is_some()
-                && !unchecked.contains(&full_ref)
-                && !plan.steps.iter().any(planned)
-                && !apps.iter().any(|app| part_of(&i.id, &app.id))
-            {
-                found.held.push(i.name.clone());
-            }
-        }
+        view.add_held(&mut found, installed, unchecked);
     }
     let name = |name: &str| name.to_lowercase();
     found
@@ -415,9 +440,6 @@ pub fn assemble(
         })
         .collect();
     found
-        .installed
-        .sort_by_key(|app| (name(&app.name), app.key.clone()));
-    found
 }
 
 /// Joins the plans of several refs into one: a runtime two apps need is in both.
@@ -434,7 +456,6 @@ pub fn merge(plans: Vec<Plan>) -> Plan {
         all.permissions.extend(plan.permissions);
         all.needs.extend(plan.needs);
         all.replaced.extend(plan.replaced);
-        all.garbled |= plan.garbled;
     }
     all
 }

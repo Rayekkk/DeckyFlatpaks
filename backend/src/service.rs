@@ -57,8 +57,6 @@ pub struct Job {
     /// Of the current item; none before its download starts.
     pub percent: Option<u8>,
     pub stopping: bool,
-    /// Started by the plugin itself.
-    pub auto: bool,
 }
 
 /// How an item of the last run ended.
@@ -329,7 +327,7 @@ impl<C: Console + 'static> Service<C> {
             .apps()
             .map(|(scope, app)| {
                 json!({
-                    "key": app.key, "scope": scope, "both": twice(&app.id), "id": app.id, "name": app.name,
+                    "key": app.key, "scope": scope, "both": twice(&app.id), "name": app.name,
                     "version": app.version, "new_version": app.new_version, "size": app.size,
                     "permissions": app.permissions, "replaced": app.replaced, "held": app.held,
                     "skipped": skipped(&app.key),
@@ -387,7 +385,7 @@ impl<C: Console + 'static> Service<C> {
         Ok(ok(Some(self.public())))
     }
 
-    fn begin(&self, kind: Kind, auto: bool) -> Result<Running<'_, C>, Error> {
+    fn begin(&self, kind: Kind) -> Result<Running<'_, C>, Error> {
         let mut job = self.job.borrow_mut();
         if job.is_some() {
             return Err(Error::refusal(BUSY));
@@ -400,7 +398,6 @@ impl<C: Console + 'static> Service<C> {
             total: 0,
             percent: None,
             stopping: false,
-            auto,
         });
         drop(job);
         emit("changed", vec![]);
@@ -727,11 +724,7 @@ impl<C: Console + 'static> Service<C> {
                 }
                 Err(e) => {
                     warn!("update of {key}: {}", first_line(&e));
-                    let error = match e.name() {
-                        NO_FLATPAK => MISSING.to_owned(),
-                        _ if e.is_refusal() => e.message().to_owned(),
-                        _ => explain(e.message()),
-                    };
+                    let error = words(&e);
                     Done {
                         key: key.clone(),
                         name,
@@ -921,7 +914,7 @@ impl<C: Console + 'static> Service<C> {
         }
     }
 
-    /// `interval` hours have passed since `at`; also when the clock was set back.
+    /// `seconds` have passed since `at`; also when the clock was set back.
     fn passed(&self, at: i64, seconds: i64) -> bool {
         let age = self.console.now() - at;
         age >= seconds || age < -HOUR
@@ -970,7 +963,7 @@ impl<C: Console + 'static> Service<C> {
         {
             return Ok(());
         }
-        let Ok(_running) = self.begin(Kind::Check, true) else {
+        let Ok(_running) = self.begin(Kind::Check) else {
             return Ok(());
         };
         if due {
@@ -1121,7 +1114,7 @@ impl<C: Console + 'static> Service<C> {
         kind: Kind,
         work: impl FnOnce(Rc<Self>) -> F + 'static,
     ) -> Result<Value, Error> {
-        std::mem::forget(self.begin(kind, false)?); // the task below gives the place back
+        std::mem::forget(self.begin(kind)?); // the task below gives the place back
         let answer = self.answer();
         tokio::task::spawn_local(async move {
             let _running = Running(&self);
@@ -1178,7 +1171,7 @@ impl<C: Console + 'static> Service<C> {
 
     pub async fn find_unused(self: Rc<Self>, (): ()) -> Result<Value, Error> {
         {
-            let _running = self.begin(Kind::Unused, false)?;
+            let _running = self.begin(Kind::Unused)?;
             self.look_for_unused().await.map_err(told)?;
         }
         self.answer()
@@ -1197,7 +1190,7 @@ impl<C: Console + 'static> Service<C> {
             return Err(Error::refusal("The list has changed. Look at it again."));
         }
         let removed = {
-            let _running = self.begin(Kind::Remove, false)?;
+            let _running = self.begin(Kind::Remove)?;
             let removed = self.remove_listed().await.map_err(told);
             self.look_for_unused().await.map_err(told)?;
             removed?
@@ -1277,15 +1270,23 @@ fn first_line(e: &Error) -> String {
 }
 
 /// An error of Flatpak in words for the user.
-fn told(e: Error) -> Error {
+fn words(e: &Error) -> String {
     match e.name() {
-        _ if e.is_refusal() => e,
-        NO_FLATPAK => Error::refusal(MISSING),
-        _ => {
-            warn!("{}", first_line(&e));
-            Error::refusal(explain(e.message()))
-        }
+        NO_FLATPAK => MISSING.to_owned(),
+        _ if e.is_refusal() => e.message().to_owned(),
+        _ => explain(e.message()),
     }
+}
+
+/// The same as a refusal for the panel; what was not expected is logged.
+fn told(e: Error) -> Error {
+    if e.is_refusal() {
+        return e;
+    }
+    if e.name() != NO_FLATPAK {
+        warn!("{}", first_line(&e));
+    }
+    Error::refusal(words(&e))
 }
 
 /// The plugin's own updater; without a home folder there is nowhere to save a download.

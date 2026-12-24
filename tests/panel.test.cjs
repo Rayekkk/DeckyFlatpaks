@@ -8,12 +8,12 @@ const { harness, all, find, findText, settle } = require('./frontend_harness.cjs
 const NOW = 1_800_000_000;
 const base = { version: '0.1.0', home: '/home/deck', settings: { interval: 24, notify: true, auto: false }, apps: [], addons: [],
   installed: [], held_addons: [], problems: [], error: '', checked_at: NOW - 300, tried_at: NOW - 300, now: NOW, job: null, results: [], unused: null };
-const app = (name, over = {}) => ({ key: `system:app/io.x.${name}/x86_64/stable`, scope: 'system', both: false, id: `io.x.${name}`,
+const app = (name, over = {}) => ({ key: `system:app/io.x.${name}/x86_64/stable`, scope: 'system', both: false,
   name, version: '1.0', new_version: '1.1', size: 5_000_000, permissions: [], replaced: '', held: false, skipped: false, ...over });
 const known = (name, over = {}) => ({ key: app(name).key, name, scope: 'system', both: false, skipped: false, installed: true, ...over });
 const addons = { key: 'system:addons', scope: 'system', items: [
   { ref: 'runtime/io.x.Mesa/x86_64/1', name: 'Mesa', version: '26.1', new_version: '', size: 200_000_000 }] };
-const job = (over = {}) => ({ kind: 'update', key: app('One').key, name: 'One', index: 1, total: 3, percent: 40, stopping: false, auto: false, ...over });
+const job = (over = {}) => ({ kind: 'update', key: app('One').key, name: 'One', index: 1, total: 3, percent: 40, stopping: false, ...over });
 const ok = (over = {}, more = {}) => ({ ok: true, state: { ...base, ...over }, ...more });
 
 /** The started plugin with its panel open; `state` answers every call, and a test may change it. */

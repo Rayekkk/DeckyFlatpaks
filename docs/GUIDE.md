@@ -47,7 +47,7 @@ The list in **Settings → Skipped apps** has every installed app. A skipped app
 
 ### Unused add-ons
 
-Shows what Flatpak itself says no app needs any more, with the size of each. **Remove** asks first and then removes exactly the listed add-ons. When the list has changed in the meantime, nothing is removed and you see the new one. What was removed is downloaded again when an app needs it.
+Shows what Flatpak itself says no app needs any more, with the size of each. **Remove** asks first and then removes exactly the listed add-ons. System and user add-ons are checked separately: when one of the two lists has changed in the meantime, nothing on it is removed and you see the new one. What was removed is downloaded again when an app needs it.
 
 ### About
 
