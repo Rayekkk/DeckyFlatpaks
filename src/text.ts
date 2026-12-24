@@ -26,7 +26,7 @@ export const names = (list: string[]): string => {
   return `${list[0]}, ${list[1]}, and ${rest === 1 ? list[2] : `${rest} more`}`;
 };
 
-/** Another build of the same version has no number to show. */
+/** Another build of the same version has no number to show, nor one its source did not name. */
 export const change = ({ version, new_version }: Pick<Item, "version" | "new_version">): string =>
   !new_version ? "New build" : version ? `${version} → ${new_version}` : new_version;
 

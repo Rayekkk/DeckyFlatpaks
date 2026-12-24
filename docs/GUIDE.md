@@ -19,7 +19,7 @@ The first row says how many updates are waiting, the most there is to download, 
 
 You can close the menu during an update. The panel shows the same progress when you open it again. After the end, **Last update** lists what was updated, what was not and why, and which open apps have to be started again to use the new version.
 
-**Available** lists the apps with their versions. "New build" means that the app changed but its version number did not. An app installed both for the system and only for you appears twice, marked **(system)** and **(user)**.
+**Available** lists the apps with their versions. "New build" means that the app changed but its version number did not, or that its source did not name the new one. An app installed both for the system and only for you appears twice, marked **(system)** and **(user)**.
 
 **Add-ons** are the parts that apps share, such as graphics drivers. They are updated together. The translations and other parts of one app count as that app.
 
@@ -107,7 +107,7 @@ Not checked: other handhelds, ARM devices, older versions of Flatpak, a real gam
 
 The plugin asks Flatpak and shows its answers. It has no list of apps of its own.
 
-- **What is waiting** comes from the plan that `flatpak update` makes before it asks for confirmation. The plugin answers "no" there, so a check changes no app. Only this plan has everything: translations, new runtimes and new permissions.
+- **What is waiting** comes from the plan that `flatpak update` makes before it asks for confirmation. The plugin answers "no" there, so a check changes no app. Only this plan has everything: translations, new runtimes and new permissions. The numbers of new versions come from the catalogue of each source, which a check refreshes first when there is something to update.
 - **An update** is the same command, answered with "yes" when the plan asks for nothing you have not seen. Afterwards the plugin compares what is installed instead of trusting the exit code.
 - **A source that does not answer** makes Flatpak say that there is nothing to update. The plugin looks for its warning, so it can tell the two apart.
 - **Names of permissions** come from the app itself, and Flatpak prints them as they are. What the plugin cannot read for certain counts as a new permission.

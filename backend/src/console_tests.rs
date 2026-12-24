@@ -231,6 +231,39 @@ printf 'Updating 1/1\342'; sleep 0.1; printf '\200\246 50%%\nUpdating 1/1… 100
     }
 
     #[test]
+    fn versions_come_from_a_fresh_catalogue_or_not_at_all() {
+        let folder = Folder::new("fresh");
+        let run = |refresh: &str, scope| {
+            let script = format!(
+                r#"echo "$*" >> '{}/calls'
+[ "$1" = update ] && {{ {refresh}; }}
+echo '[{{"ref":"app/io.x.One/x86_64/stable","version":"2","commit":"new"}}]'"#,
+                folder.0.display()
+            );
+            let _ = std::fs::remove_file(folder.0.join("calls"));
+            let offers = block_on(console(&folder, &script).offers(scope, "lab")).unwrap();
+            let calls = std::fs::read_to_string(folder.0.join("calls")).unwrap();
+            let offer = (offers[0].version.clone(), offers[0].commit.clone());
+            (offer, calls)
+        };
+        for scope in Scope::ALL {
+            let place = scope.as_str();
+            let calls = format!(
+                "update --{place} --appstream --noninteractive -- lab\nremote-ls --{place} --updates --all --json --columns=ref,version,commit -- lab\n"
+            );
+            assert_eq!(
+                run("exit 0", scope),
+                (("2".into(), "new".into()), calls.clone())
+            );
+            // an old catalogue would name an old version
+            assert_eq!(
+                run("echo 'error: no' >&2; exit 1", scope),
+                ((String::new(), "new".into()), calls)
+            );
+        }
+    }
+
+    #[test]
     fn a_language_is_named_only_when_flatpak_knows_none() {
         let folder = Folder::new("language");
         let mut system = console(&folder, "");

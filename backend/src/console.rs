@@ -78,7 +78,7 @@ pub trait Console {
     /// The program itself is there.
     fn has_flatpak(&self) -> bool;
     async fn list(&self, scope: Scope) -> Result<Vec<Installed>, Error>;
-    /// The updates `remote` has, also those Flatpak was told to hold back.
+    /// The updates `remote` has, also those Flatpak was told to hold back. Without a version where it is not known.
     async fn offers(&self, scope: Scope, remote: &str) -> Result<Vec<Offer>, Error>;
     async fn has_masks(&self, scope: Scope) -> Result<bool, Error>;
     /// The ids of the running apps, of both installations.
@@ -200,7 +200,7 @@ mod run {
 
     use super::{Console, NO_FLATPAK, Outcome, Scope, System, Watcher, game_in, online_in};
     use crate::parse::{
-        GARBLED, Installed, Offer, Prompt, has_foreign_words, parse_list, parse_masks,
+        GARBLED, Installed, Offer, Prompt, clean, has_foreign_words, parse_list, parse_masks,
         parse_offers, parse_plan, parse_progress, parse_prompt, parse_running, says_nothing_to_do,
     };
 
@@ -561,6 +561,20 @@ mod run {
 
         async fn offers(&self, scope: Scope, remote: &str) -> Result<Vec<Offer>, Error> {
             let place = format!("--{}", scope.as_str());
+            // the versions are in the local copy of the source's catalogue, which a plan does not refresh
+            let refresh = [
+                "update",
+                &place,
+                "--appstream",
+                "--noninteractive",
+                "--",
+                remote,
+            ];
+            let refreshed = self.read(scope, &refresh).await;
+            if let Err(e) = &refreshed {
+                let why = clean(e.message());
+                warn!("catalogue of {remote} not refreshed, so no versions: {why}");
+            }
             let columns = "--columns=ref,version,commit";
             let args = [
                 "remote-ls",
@@ -572,7 +586,11 @@ mod run {
                 "--",
                 remote,
             ];
-            parse_offers(&self.read(scope, &args).await?)
+            let mut offers = parse_offers(&self.read(scope, &args).await?)?;
+            if refreshed.is_err() {
+                offers.iter_mut().for_each(|offer| offer.version.clear());
+            }
+            Ok(offers)
         }
 
         async fn has_masks(&self, scope: Scope) -> Result<bool, Error> {
