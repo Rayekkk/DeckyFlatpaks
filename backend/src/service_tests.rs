@@ -306,6 +306,13 @@ impl Test {
             self.idle().await;
         });
     }
+    /// What opening the panel does.
+    fn open(&self) {
+        self.run(async {
+            self.service.clone().check((true,)).await.unwrap();
+            self.idle().await;
+        });
+    }
     fn update(&self, keys: &[&str]) -> Result<Value, Error> {
         self.accept(keys, None)
     }
@@ -866,6 +873,30 @@ fn what_the_user_saw_in_the_panel_is_not_announced() {
     t.check();
     t.later(24);
     t.tick();
+    assert!(t.notices().is_empty());
+}
+
+#[test]
+fn a_check_that_outlives_the_panel_is_announced_once() {
+    let t = Test::new("outlives");
+    t.open();
+    let notices = t.notices();
+    assert_eq!(notices.len(), 1);
+    assert_eq!(notices[0]["apps"], json!(["One", "Two"]));
+    t.later(24);
+    t.tick();
+    t.later(1);
+    t.open();
+    assert!(t.notices().is_empty());
+    // only about what waits for the user, as in the background
+    let t = Test::new("outlives-auto");
+    t.option("auto", json!(true));
+    t.open();
+    assert!(t.notices().is_empty());
+    // notifications come with background checks only
+    let t = Test::new("outlives-never");
+    t.option("interval", json!(0));
+    t.open();
     assert!(t.notices().is_empty());
 }
 

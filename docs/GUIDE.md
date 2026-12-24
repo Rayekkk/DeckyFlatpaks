@@ -38,7 +38,7 @@ An app whose developers moved to another one is not switched over by the plugin.
 <p align="center"><img src="screenshots/settings.png" alt="The settings: background checks, notifications, automatic updates and skipped apps" width="340"></p>
 
 - **Check in the background**: **Never**, **Every 6 hours**, **Every 12 hours**, **Once a day** (the default) or **Once a week**. A check waits while a game runs or there is no network. One that was missed during sleep or while the console was off runs once, a few minutes later.
-- **Notifications**: one message when a background check finds something new, and how an automatic update ended. The same update is announced once. On from the start. An update you started yourself always says how it ended when the panel is closed.
+- **Notifications**: one message when a background check finds something new, or the check that opening the panel started, if you have closed it by then, and how an automatic update ended. The same update is announced once. On from the start. An update you started yourself always says how it ended when the panel is closed.
 - **Automatic updates**: after a background check the plugin also updates. Off from the start. It never begins during a game. When a game starts meanwhile, the current app is finished and the rest waits. An app that is open waits until you close it. An app that asks for new permissions waits for you, and a failed update is tried again after the next check.
 
 ### Skipped apps

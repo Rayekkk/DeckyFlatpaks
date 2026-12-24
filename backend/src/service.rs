@@ -983,7 +983,7 @@ impl<C: Console + 'static> Service<C> {
         if due {
             self.check_all().await;
             self.tried.borrow_mut().clear();
-            self.announce(auto);
+            self.announce();
         }
         if !auto || !self.checked.borrow().error.is_empty() {
             return Ok(());
@@ -997,8 +997,12 @@ impl<C: Console + 'static> Service<C> {
     }
 
     /// Tells the user once about each update; with automatic updates only about those that wait for them.
-    fn announce(&self, auto: bool) {
+    fn announce(&self) {
         let settings = self.settings.borrow();
+        if !settings.notify || settings.interval == 0 {
+            return;
+        }
+        let auto = settings.auto;
         let (names, addons, news) = {
             let checked = self.checked.borrow();
             let wanted = |app: &crate::state::App| {
@@ -1009,7 +1013,7 @@ impl<C: Console + 'static> Service<C> {
             if auto {
                 news.retain(|identity| identity.contains(":app/"));
             }
-            if !settings.notify || news.is_subset(&checked.notified) {
+            if news.is_subset(&checked.notified) {
                 return;
             }
             let apps = checked.apps().filter(|(_, app)| wanted(app));
@@ -1115,7 +1119,12 @@ impl<C: Console + 'static> Service<C> {
             if !soft {
                 me.tried.borrow_mut().clear();
             }
-            // on the screen, so no notification follows
+            if soft {
+                // the panel may be closed by now; one that is open shows no notification
+                me.announce();
+                return;
+            }
+            // asked for and on the screen, so no notification follows
             let news = me.checked.borrow().news(|_| true);
             me.checked.borrow_mut().notified = news;
             me.save_check();

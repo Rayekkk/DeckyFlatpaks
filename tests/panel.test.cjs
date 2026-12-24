@@ -188,6 +188,18 @@ test('a notice becomes one toast, also with the panel closed, and none for what 
   assert.equal(p.h.toasts.length, 3);
 });
 
+test('news found with the panel open bring no toast, also not later', async () => {
+  let waiting = [];
+  const p = await open({}, { take_notices: () => { const state = waiting; waiting = []; return { ok: true, state }; } });
+  waiting = [{ kind: 'available', apps: ['One'], addons: 0 }];
+  p.h.emit('notice');
+  await settle();
+  p.h.unmount();
+  p.h.emit('notice');
+  await settle();
+  assert.equal(p.h.toasts.length, 0);
+});
+
 test('an unloaded plugin hears nothing', async () => {
   const p = await open();
   const before = p.h.calls.length;
