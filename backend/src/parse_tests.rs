@@ -393,3 +393,169 @@ proptest! {
         }
     }
 }
+
+/// An id, arch or branch as Flatpak allows it.
+fn part() -> impl Strategy<Value = String> {
+    prop_oneof![
+        "[A-Za-z0-9_][A-Za-z0-9._+-]{0,20}",
+        "[A-Za-z0-9_]",
+        "[a-z]{255}",
+    ]
+}
+
+fn json() -> impl Strategy<Value = Value> {
+    let leaf = prop_oneof![
+        Just(Value::Null),
+        any::<bool>().prop_map(Value::from),
+        any::<i64>().prop_map(Value::from),
+        any::<String>().prop_map(Value::from),
+    ];
+    leaf.prop_recursive(3, 20, 4, |inner| {
+        prop_oneof![
+            proptest::collection::vec(inner.clone(), 0..4).prop_map(Value::from),
+            proptest::collection::vec((any::<String>(), inner), 0..4)
+                .prop_map(|pairs| Value::Object(pairs.into_iter().collect())),
+        ]
+    })
+}
+
+/// Permissions as Flatpak prints them: each name, and what its note says when it has one.
+fn permissions() -> impl Strategy<Value = Vec<(String, Option<String>)>> {
+    let name = "[a-zé]([a-z :.-]{0,10}[a-z])?";
+    let note = "[a-zé/~!]([ -~]{0,20}[a-z])?";
+    proptest::collection::vec((name, proptest::option::of(note)), 1..8)
+}
+
+fn permission_lines(permissions: &[(String, Option<String>)]) -> Vec<String> {
+    let (mut names, mut notes) = (vec![], vec![]);
+    for (name, note) in permissions {
+        names.push(match note {
+            Some(note) => {
+                let number = notes.len() + 1;
+                notes.push(format!("    [{number}] {note}"));
+                format!("{name} [{number}]")
+            }
+            None => name.clone(),
+        });
+    }
+    let mut lines = vec![format!("    {}", names.join("\t")), String::new()];
+    lines.append(&mut notes);
+    lines
+}
+
+fn borrowed(lines: &[String]) -> Vec<&str> {
+    lines.iter().map(String::as_str).collect()
+}
+
+proptest! {
+    #[test]
+    fn a_ref_is_read_as_it_was_written(id in part(), arch in part(), branch in part(), kind in 0..3) {
+        let (prefix, kind) = [("app/", Some(true)), ("runtime/", Some(false)), ("", None)][kind as usize];
+        let text = format!("{prefix}{id}/{arch}/{branch}");
+        prop_assert_eq!(parse_ref(&text), Some((kind, id, arch, branch)));
+        prop_assert_eq!(parse_ref(&format!("{text}/")), None);
+    }
+
+    /// A ref that is accepted is the whole text, in parts that are never an option or a path.
+    #[test]
+    fn a_ref_has_nothing_else_in_it(text in "((app|runtime|[a-z]{1,3}|[-. é\n]|\\.\\.)/?){0,6}") {
+        if let Some((kind, id, arch, branch)) = parse_ref(&text) {
+            let prefix = match kind {
+                Some(true) => "app/",
+                Some(false) => "runtime/",
+                None => "",
+            };
+            prop_assert_eq!(format!("{prefix}{id}/{arch}/{branch}"), text);
+            for part in [id, arch, branch] {
+                prop_assert!(!part.is_empty() && !part.starts_with(['-', '.']));
+            }
+        }
+    }
+
+    #[test]
+    fn a_json_list_keeps_every_entry(entries in proptest::collection::vec(json(), 0..6), cut in any::<prop::sample::Index>()) {
+        let whole = Value::from(entries.clone()).to_string().into_bytes();
+        prop_assert_eq!(parse_entries(&whole), Ok(entries.clone()));
+        // cut short it is an error, never a shorter list
+        prop_assert!(parse_entries(&whole[..1 + cut.index(whole.len() - 1)]).is_err());
+        let wrapped = serde_json::json!({ "list": entries }).to_string();
+        prop_assert!(parse_entries(wrapped.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn a_json_list_too_deep_is_an_error(depth in 200..100_000_usize) {
+        prop_assert!(parse_entries("[".repeat(depth).as_bytes()).is_err());
+        let closed = "[".repeat(depth) + &"]".repeat(depth);
+        prop_assert!(parse_entries(closed.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn a_bad_entry_leaves_the_good_ones(ids in proptest::collection::vec(part(), 1..5), bad in json(), at in any::<prop::sample::Index>()) {
+        let mut entries: Vec<Value> = ids
+            .iter()
+            .map(|id| serde_json::json!({ "ref": format!("{id}/x86_64/stable") }))
+            .collect();
+        entries.insert(at.index(ids.len() + 1), bad);
+        let list = parse_list(Value::from(entries).to_string().as_bytes()).unwrap();
+        prop_assert_eq!(list.into_iter().map(|i| i.id).collect::<Vec<_>>(), ids);
+    }
+
+    #[test]
+    fn a_row_is_read_as_it_was_written(
+        number in 1..1000,
+        op in prop::sample::select(vec![('i', Op::Install), ('u', Op::Update), ('r', Op::Remove)]),
+        id in part(),
+        arch in proptest::option::of(part()),
+        branch in part(),
+        source in part(),
+        kb in 0..1_000_000_u64,
+        partial in any::<bool>(),
+    ) {
+        let (letter, op) = op;
+        let arch_cell = arch.as_ref().map(|arch| format!("{arch}\t")).unwrap_or_default();
+        let mut row = format!(" {number}.\t   \t{id}\t{arch_cell}{branch}\t{letter}");
+        let mut size = 0;
+        if op != Op::Remove {
+            let partial = if partial { " (partial)" } else { "" };
+            row += &format!("\t{source}\t< {kb}\u{a0}kB{partial}");
+            size = kb * 1000;
+        }
+        prop_assert_eq!(parse_step(&row), Some(Step { op, id, arch, branch, size }), "{:?}", row);
+    }
+
+    #[test]
+    fn permissions_are_read_as_they_were_written(permissions in permissions()) {
+        let lines = permission_lines(&permissions);
+        let expected: Vec<String> = permissions
+            .iter()
+            .map(|(name, note)| match note {
+                Some(note) => format!("{name}: {note}"),
+                None => name.clone(),
+            })
+            .collect();
+        prop_assert_eq!(parse_permissions(&borrowed(&lines)), expected);
+    }
+
+    /// A line that a name was made to look like is noticed, wherever it is.
+    #[test]
+    fn a_forged_permission_line_is_noticed(
+        permissions in permissions(),
+        forged in "    \\[[1-9]\\] [a-z]{0,5}|[a-z]{1,9}",
+        at in any::<prop::sample::Index>(),
+    ) {
+        let mut lines = permission_lines(&permissions);
+        lines.insert(at.index(lines.len() + 1), forged);
+        let wanted = parse_permissions(&borrowed(&lines));
+        prop_assert!(wanted.iter().any(|w| w == UNREADABLE), "{:?}: {:?}", lines, wanted);
+    }
+
+    /// Whatever the lines are, every word of theirs is shown.
+    #[test]
+    fn no_permission_is_lost(lines in proptest::collection::vec("( {4})?([a-z]{1,4}|\\[[0-9]\\]|[\\[\\], \té]){0,12}", 0..8)) {
+        let wanted = parse_permissions(&borrowed(&lines));
+        prop_assert!(!wanted.is_empty());
+        for word in lines.iter().flat_map(|line| line.split(|c: char| !c.is_alphabetic())) {
+            prop_assert!(wanted.iter().any(|w| w.contains(word)), "{:?} of {:?}: {:?}", word, lines, wanted);
+        }
+    }
+}

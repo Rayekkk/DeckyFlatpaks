@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 
+use proptest::prelude::*;
+
 use super::*;
 use crate::parse::parse_plan;
 
@@ -254,4 +256,23 @@ fn news_names_each_build() {
     checked.system.apps = vec![app("2")];
     assert!(!checked.news(|_| true).is_subset(&first));
     assert!(checked.news(|_| false).is_empty());
+}
+
+proptest! {
+    #[test]
+    fn a_key_is_read_as_it_was_written(user in any::<bool>(), app in any::<bool>(), rest in "[A-Za-z0-9_][A-Za-z0-9._+-]{0,9}(/[A-Za-z0-9_][A-Za-z0-9._+-]{0,9}){2}") {
+        let scope = if user { Scope::User } else { Scope::System };
+        let full_ref = format!("{}/{rest}", if app { "app" } else { "runtime" });
+        let key = app_key(scope, &full_ref);
+        prop_assert_eq!(parse_key(&key), app.then_some((scope, full_ref.as_str())));
+    }
+
+    /// A key that is accepted is only a scope and the whole ref of an app.
+    #[test]
+    fn a_key_has_nothing_else_in_it(key in "(user|system|User|)[: ]{0,2}(app|runtime|)(/?[-a-z.:é\n]{1,3}){0,4}") {
+        if let Some((scope, full_ref)) = parse_key(&key) {
+            prop_assert!(full_ref.starts_with("app/") && crate::parse::is_full_ref(full_ref));
+            prop_assert_eq!(app_key(scope, full_ref), key);
+        }
+    }
 }
