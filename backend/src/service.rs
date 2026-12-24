@@ -19,7 +19,7 @@ use serde::Serialize;
 
 use crate::console::{Console, Look, NO_FLATPAK, Outcome, Scope, Watcher};
 use crate::parse::{
-    GARBLED, Installed, Listed, Op, Plan, Progress, explain, is_source, parse_unchecked,
+    GARBLED, Installed, Listed, NO_REASON, Op, Plan, Progress, explain, is_source, parse_unchecked,
 };
 use crate::state::{
     Checked, Found, Known, Settings, app_key, assemble, installed_for, merge, parse_key,
@@ -507,14 +507,7 @@ impl<C: Console + 'static> Service<C> {
                     *self.checked.borrow_mut().found_mut(scope) = found;
                 }
                 Err(e) => {
-                    let why = match e.name() {
-                        NO_FLATPAK => MISSING.to_owned(),
-                        _ if e.is_refusal() => e.message().to_owned(),
-                        _ => explain(&format!(
-                            "error: {}",
-                            e.message().trim_start_matches("error: ")
-                        )),
-                    };
+                    let why = words(&e);
                     warn!(
                         "check of the {} installation: {}",
                         scope.as_str(),
@@ -1780,7 +1773,13 @@ fn words(e: &Error) -> String {
     match e.name() {
         NO_FLATPAK => MISSING.to_owned(),
         _ if e.is_refusal() => e.message().to_owned(),
-        _ => explain(e.message()),
+        _ => match explain(e.message()) {
+            // this program's own errors do not start with "error:"
+            why if why == NO_REASON && !e.message().trim().is_empty() => {
+                explain(&format!("error: {}", first_line(e)))
+            }
+            why => why,
+        },
     }
 }
 

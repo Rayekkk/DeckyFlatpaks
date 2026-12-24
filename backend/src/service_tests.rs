@@ -138,6 +138,9 @@ impl Console for Rc<Fake> {
     }
     async fn catalog(&self, scope: Scope, remote: &str) -> Result<Vec<Listed>, Error> {
         self.read.set(self.read.get() + 1);
+        if let Some(e) = &*self.dead.borrow() {
+            return Err(e.clone());
+        }
         if self.closed.borrow().contains(&(scope, remote)) {
             return Err(Error::other("error: Could not connect"));
         }
@@ -1360,6 +1363,50 @@ fn a_failed_check_is_repeated_after_an_hour() {
     t.later(1);
     t.tick();
     assert_eq!(t.names("apps").len(), 2);
+}
+
+#[test]
+fn every_failure_tells_its_reason() {
+    let t = shop("reasons");
+    t.check();
+    let (one, paint) = (key("io.x.One"), key("io.x.Paint"));
+    for (message, why) in [
+        (
+            "Flatpak printed too much",
+            "Flatpak says: Flatpak printed too much",
+        ),
+        ("error: odd", "Flatpak says: odd"),
+        ("\nNote that x\nerror: odd", "Flatpak says: odd"),
+        ("\nNote that x\n", "Flatpak says: Note that x"),
+        (
+            "Warning: Treating remote fetch error as non-fatal since x",
+            "There was no answer from its source. Try again later.",
+        ),
+        (
+            "flatpak list took too long",
+            "The download failed. Check the internet connection and try again.",
+        ),
+        (
+            "garbled plan\nodd",
+            "Its list of changes does not look right, so it was left alone.",
+        ),
+        (" \n", "Flatpak gave no reason."),
+        ("", "Flatpak gave no reason."),
+    ] {
+        *t.fake.dead.borrow_mut() = Some(Error::other(message));
+        t.update(&[&one]).unwrap();
+        assert_eq!(t.state()["results"][0]["error"], why, "update: {message}");
+        assert_eq!(t.uninstall(&one)["error"], why, "removal: {message}");
+        assert_eq!(t.install(&paint, &[])["error"], why, "install: {message}");
+        let look = t.look_at(&paint).unwrap_err();
+        assert_eq!(look.message(), why, "look: {message}");
+        let unused = t.run(t.service.clone().find_unused(())).unwrap_err();
+        assert_eq!(unused.message(), why, "unused: {message}");
+        let search = t.search("paint").unwrap_err();
+        assert_eq!(search.message(), why, "search: {message}");
+        t.check();
+        assert_eq!(t.state()["error"], why, "check: {message}");
+    }
 }
 
 #[test]

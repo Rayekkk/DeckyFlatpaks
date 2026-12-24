@@ -505,6 +505,9 @@ pub fn parse_masks(output: &str) -> bool {
         .any(|line| line.starts_with(' ') && !line.trim().is_empty())
 }
 
+/// What `explain` says when it finds no reason.
+pub const NO_REASON: &str = "Flatpak gave no reason.";
+
 /// Why Flatpak failed, for the user: its own words only when none of the usual reasons fits.
 pub fn explain(errors: &str) -> String {
     let has = |texts: &[&str]| texts.iter().any(|text| errors.contains(text));
@@ -548,7 +551,7 @@ pub fn explain(errors: &str) -> String {
         None if has(&["Treating remote fetch error"]) => {
             "There was no answer from its source. Try again later.".into()
         }
-        None => "Flatpak gave no reason.".into(),
+        None => NO_REASON.into(),
     }
 }
 
