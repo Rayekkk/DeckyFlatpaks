@@ -17,7 +17,8 @@ type Addons = { key: string; scope: Scope; items: Array<Item & { ref: string }> 
 type Known = { key: string; name: string; scope: Scope | null; both: boolean; skipped: boolean; installed: boolean };
 export type Job = { kind: "check" | "update" | "unused" | "remove"; key: string; name: string; index: number; total: number;
   percent: number | null; stopping: boolean };
-type Done = { key: string; name: string; ok: boolean; error: string; restart: boolean };
+/** `partial`: not `ok` only because of an add-on; the app itself is updated. */
+type Done = { key: string; name: string; ok: boolean; partial: boolean; error: string; restart: boolean };
 export type Unused = { scope: Scope; id: string; branch: string; name: string; size: number };
 export type State = {
   version: string; home: string;
@@ -35,7 +36,7 @@ export type State = {
 };
 export type Notice =
   | { kind: "available"; apps: string[]; addons: number }
-  | { kind: "finished"; auto: boolean; done: string[]; failed: string[]; restart: string[] };
+  | { kind: "finished"; auto: boolean; done: string[]; partial: string[]; failed: string[]; restart: string[] };
 
 type Answer = Result<State> & { removed?: number; freed?: number };
 

@@ -38,6 +38,8 @@ const FOLDER: &str = "DeckyFlatpaks";
 const NO_HOME: &str = "Decky did not say where your home folder is.";
 const BUSY: &str = "Something else is still running. Wait until it is done.";
 const GONE: &str = "This update is not on the list any more. Check for updates again.";
+/// The error of an app that is updated, but not with all of its add-ons.
+const PARTIAL: &str = "Partial";
 const MISSING: &str = "Flatpak is not installed on this console.";
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -68,6 +70,8 @@ pub struct Done {
     pub key: String,
     pub name: String,
     pub ok: bool,
+    /// Not `ok` only because of an add-on: the app itself is updated.
+    pub partial: bool,
     pub error: String,
     /// The app ran meanwhile: the new version starts with it the next time.
     pub restart: bool,
@@ -741,6 +745,7 @@ impl<C: Console + 'static> Service<C> {
                         key: key.clone(),
                         name,
                         ok: true,
+                        partial: false,
                         error: String::new(),
                         restart,
                     }
@@ -752,6 +757,7 @@ impl<C: Console + 'static> Service<C> {
                         key: key.clone(),
                         name,
                         ok: false,
+                        partial: e.name() == PARTIAL,
                         error,
                         restart: false,
                     }
@@ -853,7 +859,10 @@ impl<C: Console + 'static> Service<C> {
             let why = explain(&outcome.errors);
             return Err(Error::refusal(match app {
                 Some(_) if left.iter().any(|l| l == id) => why,
-                Some(_) => format!("It is updated, but not all of its add-ons are. {why}"),
+                Some(_) => {
+                    let why = format!("It is updated, but not all of its add-ons are. {why}");
+                    return Err(Error::new(PARTIAL, why));
+                }
                 None => {
                     let name = |id: &String| {
                         let known = before.iter().find(|i| i.id == *id);
@@ -900,8 +909,11 @@ impl<C: Console + 'static> Service<C> {
                 .collect()
         };
         let notice = json!({"kind": "finished", "auto": auto, "done": names(&|d| d.ok),
-            "failed": names(&|d| !d.ok), "restart": names(&|d| d.restart)});
-        info!("updated {}, failed {}", notice["done"], notice["failed"]);
+            "partial": names(&|d| d.partial), "failed": names(&|d| !d.ok && !d.partial), "restart": names(&|d| d.restart)});
+        info!(
+            "updated {}, in part {}, failed {}",
+            notice["done"], notice["partial"], notice["failed"]
+        );
         drop(results);
         if !auto || self.settings.borrow().notify {
             self.tell(notice);
@@ -1306,6 +1318,7 @@ fn first_line(e: &Error) -> String {
 fn words(e: &Error) -> String {
     match e.name() {
         NO_FLATPAK => MISSING.to_owned(),
+        PARTIAL => e.message().to_owned(),
         _ if e.is_refusal() => e.message().to_owned(),
         _ => explain(e.message()),
     }

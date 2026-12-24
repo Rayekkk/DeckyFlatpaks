@@ -25,6 +25,8 @@ struct Ref {
     masked: bool,
     /// Flatpak refuses to plan it.
     broken: bool,
+    /// An add-on its new version needs and that does not come.
+    lacks: String,
     unused: bool,
 }
 
@@ -173,6 +175,15 @@ impl Console for Rc<Fake> {
                 branch: r.installed.branch.clone(),
                 size: 1_000_000,
             });
+            if !r.lacks.is_empty() {
+                outcome.plan.steps.push(Step {
+                    op: Op::Install,
+                    id: r.lacks.clone(),
+                    arch: None,
+                    branch: "stable".into(),
+                    size: 1_000_000,
+                });
+            }
             if !r.permissions.is_empty() {
                 outcome
                     .plan
@@ -650,10 +661,37 @@ fn updates_go_one_by_one_and_a_failure_stops_nothing() {
     assert_eq!(
         t.notices(),
         [
-            json!({"kind": "finished", "auto": false, "done": ["Two", "Add-ons"], "failed": ["One"], "restart": ["Two"]})
+            json!({"kind": "finished", "auto": false, "done": ["Two", "Add-ons"], "partial": [], "failed": ["One"], "restart": ["Two"]})
         ]
     );
     assert!(t.notices().is_empty());
+}
+
+#[test]
+fn an_app_without_a_new_addon_is_updated_in_part() {
+    let t = Test::new("partial");
+    t.fake
+        .with("io.x.One", |r| r.lacks = "io.x.One.Locale".into());
+    t.fake.with("io.x.Two", |r| r.fails = "odd".into());
+    t.check();
+    t.update(&[&key("io.x.One"), &key("io.x.Two")]).unwrap();
+    let state = t.state();
+    let results = state["results"].as_array().unwrap();
+    assert_eq!(
+        (&results[0]["ok"], &results[0]["partial"]),
+        (&json!(false), &json!(true))
+    );
+    let error = results[0]["error"].as_str().unwrap();
+    assert!(error.starts_with("It is updated, but not all of its add-ons are."));
+    assert_eq!(
+        (&results[1]["ok"], &results[1]["partial"]),
+        (&json!(false), &json!(false))
+    );
+    let notice = &t.notices()[0];
+    assert_eq!(
+        (&notice["done"], &notice["partial"], &notice["failed"]),
+        (&json!([]), &json!(["One"]), &json!(["Two"]))
+    );
 }
 
 #[test]

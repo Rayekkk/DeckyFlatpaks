@@ -123,8 +123,8 @@ test('a running update shows its progress and can stop after the item', async ()
   assert.equal(bar().props.nProgress, 80);
   await p.press('Stop after this one');
   assert.equal(p.sent('stop_queue').length, 1);
-  p.answers.state = { results: [{ key: app('One').key, name: 'One', ok: true, error: '', restart: true },
-    { key: app('Two').key, name: 'Two', ok: false, error: 'There is not enough free space.', restart: false }] };
+  p.answers.state = { results: [{ key: app('One').key, name: 'One', ok: true, partial: false, error: '', restart: true },
+    { key: app('Two').key, name: 'Two', ok: false, partial: false, error: 'There is not enough free space.', restart: false }] };
   p.h.emit('changed');
   await settle();
   const text = p.text();
@@ -132,7 +132,7 @@ test('a running update shows its progress and can stop after the item', async ()
 });
 
 test('a refused change says why at its control', async () => {
-  const p = await open({ apps: [app('One')] }, { update: { ok: false, error: 'Something else is still running.' } });
+  const p = await open({ apps: [app('One')] }, { update: { ok: false, partial: false, error: 'Something else is still running.' } });
   await p.press('Update all');
   assert.ok(p.text().includes('Something else is still running.'));
   assert.equal(p.h.toasts.at(-1).body, 'Something else is still running.');
@@ -172,7 +172,7 @@ test('unused add-ons are looked for, listed and removed after a question', async
 
 test('a notice becomes one toast, also with the panel closed, and none for what is on the screen', async () => {
   const notice = { kind: 'available', apps: ['One', 'Two', 'Three', 'Four'], addons: 1 };
-  const finished = { kind: 'finished', auto: true, done: ['One'], failed: [], restart: [] };
+  const finished = { kind: 'finished', auto: true, done: ['One'], partial: [], failed: [], restart: [] };
   let waiting = [notice];
   const p = await open({}, { take_notices: () => { const state = waiting; waiting = []; return { ok: true, state }; } });
   assert.equal(p.h.toasts.length, 1);  // came before the panel was drawn
@@ -232,7 +232,7 @@ test('a check leaves what is known on the screen', async () => {
 });
 
 test('add-ons that were not updated say why on their page', async () => {
-  const p = await open({ addons: [addons], results: [{ key: 'system:addons', name: 'Add-ons', ok: false, error: 'No space.', restart: false }] });
+  const p = await open({ addons: [addons], results: [{ key: 'system:addons', name: 'Add-ons', ok: false, partial: false, error: 'No space.', restart: false }] });
   p.enter('Add-ons');
   assert.ok(p.text().includes('Not updated: Add-ons') && p.text().includes('No space.'));
 });
@@ -247,7 +247,7 @@ test('an app page says "Up to date" only when that is known', async () => {
     return p.text();
   };
   assert.ok((await now({ installed: [known('One')] })).includes('Up to date'));
-  const failed = [{ key: app('One').key, name: 'One', ok: false, error: 'It is not installed any more.', restart: false }];
+  const failed = [{ key: app('One').key, name: 'One', ok: false, partial: false, error: 'It is not installed any more.', restart: false }];
   const gone = await now({ results: failed });
   assert.ok(gone.includes('Not installed any more') && !gone.includes('Up to date') && !gone.includes('Skip this app'));
   const unsure = await now({ installed: [known('One')], problems: ['One could not be checked.'] });
@@ -308,11 +308,30 @@ test('add-ons without a working source are not called up to date', async () => {
   assert.ok(p.text().includes('Nothing else to update') && !p.text().includes('Up to date'));
 });
 
+test('an app that lacks only an add-on is not called "not updated"', async () => {
+  let waiting = [];
+  const results = [{ key: app('One').key, name: 'One', ok: false, partial: true, error: 'It is updated, but not all of its add-ons are.', restart: false }];
+  const p = await open({ apps: [app('One')], installed: [known('One')] },
+    { take_notices: () => { const state = waiting; waiting = []; return { ok: true, state }; } });
+  p.enter('One');
+  p.answers.state = { installed: [known('One')], results };
+  p.h.emit('changed');
+  await settle();
+  const page = p.text();
+  assert.ok(page.includes('Updated, but not all add-ons') && page.includes('It is updated, but') && !page.includes('Not updated'));
+  waiting = [{ kind: 'finished', auto: false, done: [], partial: ['One'], failed: ['Two'], restart: [] }];
+  p.h.emit('notice');
+  await settle();
+  assert.equal(p.h.toasts.at(-1).body, 'Not all add-ons of One were updated. Could not update Two.');
+  const q = await open({ installed: [known('One')], results });
+  assert.ok(q.text().includes('Updated, but not all add-ons: One') && !q.text().includes('Not updated'));
+});
+
 test('the end of an update is told on a page that does not show it', async () => {
   let waiting = [];
   const p = await open({}, { take_notices: () => { const state = waiting; waiting = []; return { ok: true, state }; } });
   const end = async () => {
-    waiting = [{ kind: 'finished', auto: false, done: ['One'], failed: [], restart: [] }];
+    waiting = [{ kind: 'finished', auto: false, done: ['One'], partial: [], failed: [], restart: [] }];
     p.h.emit('notice');
     await settle();
     return p.h.toasts.length;

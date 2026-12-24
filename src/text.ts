@@ -98,6 +98,7 @@ export const noticeText = (notice: Notice): string => {
   }
   return [
     notice.done.length && `Updated ${names(notice.done)}.`,
+    notice.partial.length && `Not all add-ons of ${names(notice.partial)} were updated.`,
     notice.failed.length && `Could not update ${names(notice.failed)}.`,
     notice.restart.length && `Restart ${names(notice.restart)} to use the new version.`,
   ].filter(Boolean).join(" ");

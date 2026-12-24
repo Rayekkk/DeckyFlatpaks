@@ -67,7 +67,7 @@ The last row of the panel: the version, the license, Rayek's store and [updates 
 | "Not known" | The last check did not reach everything, or the app has no working source, so the plugin does not say that the app is up to date. The main page has the reason |
 | "There is not enough free space. …" | Free some space, for example with **Unused add-ons**, and try again. The old version still works |
 | "The download failed. …" | Check the network and update again. What was already downloaded is used |
-| "It is updated, but not all of its add-ons are. …" | The app works in its new version. Update again later |
+| "Updated, but not all add-ons" · "It is updated, but not all of its add-ons are. …" | The app works in its new version. Update again later |
 | "Restart …" | The app was open during the update. The new version starts the next time |
 | "Held back in Flatpak" | The app or add-on is masked. `flatpak mask` in a terminal in Desktop Mode lists the masks |
 | "Something else is still running. …" | One thing runs at a time. Wait for the check or the update to end |
