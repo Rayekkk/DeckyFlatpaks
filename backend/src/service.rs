@@ -445,10 +445,9 @@ impl<C: Console + 'static> Service<C> {
                 continue;
             }
             match self.check_one(scope).await {
-                Ok(found) => {
-                    // an empty installation asked nobody
-                    answers += usize::from(found.is_some());
-                    *self.checked.borrow_mut().found_mut(scope) = found.unwrap_or_default();
+                Ok((found, answered)) => {
+                    answers += usize::from(answered);
+                    *self.checked.borrow_mut().found_mut(scope) = found;
                 }
                 Err(e) => {
                     let why = match e.name() {
@@ -499,11 +498,11 @@ impl<C: Console + 'static> Service<C> {
         !Scope::ALL.iter().any(|scope| self.console.exists(*scope)) && !self.console.has_flatpak()
     }
 
-    /// `None`: nothing is installed there.
-    async fn check_one(&self, scope: Scope) -> Result<Option<Found>, Error> {
+    /// Also whether any source answered: with nothing installed, or nothing that has a working source, none was asked.
+    async fn check_one(&self, scope: Scope) -> Result<(Found, bool), Error> {
         let installed = self.console.list(scope).await?;
         if installed.is_empty() {
-            return Ok(None);
+            return Ok((Found::default(), false));
         }
         let working = self.console.sources(scope).await?;
         let mut problems = vec![];
@@ -528,7 +527,12 @@ impl<C: Console + 'static> Service<C> {
         for full_ref in &unchecked {
             *silent.entry(origin(full_ref)).or_default() += 1;
         }
-        if unchecked.len() >= installed.len() {
+        let askable: Vec<&Installed> = installed
+            .iter()
+            .filter(|i| working.contains(&i.origin))
+            .collect();
+        // shortcut: what is masked was not asked either, but Flatpak does not name it, so it counts as an answer
+        if !askable.is_empty() && askable.iter().all(|i| unchecked.contains(&i.full_ref())) {
             let names: Vec<&str> = silent.into_keys().collect();
             return Err(Error::refusal(format!(
                 "No answer from {}. Check the internet connection.",
@@ -572,7 +576,7 @@ impl<C: Console + 'static> Service<C> {
         lost.retain(|lost| !found.apps.iter().any(|app| app.key == lost.key));
         found.unreachable = lost;
         self.keep_unchecked(scope, &mut found, &installed, &unchecked);
-        Ok(Some(found))
+        Ok((found, !askable.is_empty()))
     }
 
     /// One app Flatpak cannot plan for (its runtime is offered nowhere) stops the whole plan: asks for each app alone.

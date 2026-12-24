@@ -1276,3 +1276,35 @@ fn an_app_with_an_update_is_not_named_as_sourceless() {
     assert_eq!(t.names("apps"), ["Old", "One", "Two"]);
     assert_eq!(t.state()["unreachable"], json!([]));
 }
+
+#[test]
+fn what_was_not_asked_does_not_make_a_silent_check_a_good_one() {
+    // the app without a source is next to the silent ones, or alone in the other installation
+    for (name, scope) in [("same", Scope::System), ("alone", Scope::User)] {
+        let t = Test::new(name);
+        t.fake.refs.borrow_mut().pop(); // the user's only app
+        t.fake.dead_sources.borrow_mut().insert("gone".into());
+        let mut app = a_ref(true, "io.x.Old", false);
+        app.installed.origin = "gone".into();
+        t.fake.refs.borrow_mut().push((scope, app));
+        for id in ["io.x.One", "io.x.Two", "io.x.Mesa"] {
+            t.fake.with(id, |r| r.silent = true);
+        }
+        t.tick();
+        let state = t.state();
+        let error = state["error"].as_str().unwrap();
+        assert!(error.contains("No answer from lab"), "{name}: {error}");
+        // so it is repeated soon
+        for id in ["io.x.One", "io.x.Two", "io.x.Mesa"] {
+            t.fake.with(id, |r| r.silent = false);
+        }
+        t.later(1);
+        t.tick();
+        assert_eq!(t.names("apps"), ["One", "Two"], "{name}");
+        // with nobody to ask there is no error either
+        t.fake.dead_sources.borrow_mut().insert("lab".into());
+        t.check();
+        assert_eq!(t.state()["error"], "");
+        assert_eq!(t.state()["unreachable"].as_array().unwrap().len(), 4);
+    }
+}
