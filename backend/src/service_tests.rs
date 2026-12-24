@@ -1308,3 +1308,38 @@ fn what_was_not_asked_does_not_make_a_silent_check_a_good_one() {
         assert_eq!(t.state()["unreachable"].as_array().unwrap().len(), 4);
     }
 }
+
+#[test]
+fn nothing_to_update_without_a_working_source_is_no_success() {
+    let t = Test::new("source-lost");
+    let mut codecs = a_ref(false, "io.x.Codecs", true);
+    codecs.installed.origin = "gone".into();
+    t.fake
+        .with("io.x.One", |r| r.installed.origin = "gone".into());
+    t.fake.with("io.x.Mesa", |r| r.offer = None);
+    t.fake.refs.borrow_mut().push((Scope::System, codecs));
+    t.check();
+    // since that check one source has gone, and Two was updated by something else
+    t.fake.dead_sources.borrow_mut().insert("gone".into());
+    t.fake.with("io.x.Two", |r| r.offer = None);
+    t.update(&[&key("io.x.One"), &key("io.x.Two"), ADDONS])
+        .unwrap();
+    let results = t.state()["results"].clone();
+    let result = |at: usize| (results[at]["ok"].clone(), results[at]["error"].clone());
+    let lost = "It has no working source.";
+    assert_eq!(result(0), (json!(false), json!(lost)));
+    assert_eq!(result(1), (json!(true), json!("")));
+    let addons = format!("Not in place: Codecs. {lost}");
+    assert_eq!(result(2), (json!(false), json!(addons)));
+    assert!(t.fake.updated.borrow().is_empty());
+}
+
+#[test]
+fn nothing_to_update_with_unreadable_sources_is_no_success() {
+    let t = Test::new("source-unread");
+    t.check();
+    t.fake.with("io.x.One", |r| r.offer = None);
+    t.fake.unreadable.set(true);
+    t.update(&[&key("io.x.One")]).unwrap();
+    assert_eq!(t.state()["results"][0]["ok"], false);
+}

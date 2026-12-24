@@ -845,6 +845,14 @@ impl<C: Console + 'static> Service<C> {
                 },
             ));
         }
+        // Flatpak also finds nothing to update when the source has gone since the last check
+        let mut lost = vec![];
+        if outcome.plan.steps.is_empty() {
+            let working = self.console.sources(scope).await?;
+            let gone =
+                |i: &&Installed| refs.contains(&i.full_ref()) && !working.contains(&i.origin);
+            lost.extend(before.iter().filter(gone).map(|i| i.id.clone()));
+        }
         let after = self.console.list(scope).await?;
         let mut left = unfinished(&outcome.plan, &before, &after, outcome.finished);
         let silent = parse_unchecked(&outcome.errors);
@@ -854,13 +862,17 @@ impl<C: Console + 'static> Service<C> {
         });
         // the rest of the plan may have been done without them
         left.extend(silent.map(|i| i.id.clone()));
+        left.extend(lost.iter().cloned());
         if !left.is_empty() {
             info!(
                 "not in place after the update of {key}: {}",
                 left.join(", ")
             );
             let id = app.map_or("", |(_, full_ref)| id_of(full_ref));
-            let why = explain(&outcome.errors);
+            let why = match lost.is_empty() {
+                true => explain(&outcome.errors),
+                false => "It has no working source.".into(),
+            };
             return Err(Error::refusal(match app {
                 Some(_) if left.iter().any(|l| l == id) => why,
                 Some(_) => {
