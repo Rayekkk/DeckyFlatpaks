@@ -1,0 +1,322 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
+
+use super::*;
+
+/// A folder of its own for each test, removed afterwards.
+struct Folder(PathBuf);
+
+impl Folder {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("flatpaks-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+    fn write(&self, name: &str, text: &str) {
+        let path = self.0.join(name);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn a_game_is_what_steam_started() {
+    let proc = Folder::new("game");
+    assert!(!game_in(&proc.0));
+    proc.write("self/cmdline", "AppId=999\0");
+    proc.write("7/cmdline", "reaper\0AppId=0\0AppId=x\0");
+    proc.write("7/environ", "SteamAppId=0\0SteamAppId=\0");
+    assert!(!game_in(&proc.0));
+    proc.write("8/environ", "HOME=/x\0SteamAppId=111\0");
+    assert!(game_in(&proc.0));
+    proc.write("8/environ", "");
+    proc.write("9/cmdline", "reaper\0SteamLaunch\0AppId=222\0--\0");
+    assert!(game_in(&proc.0));
+}
+
+#[test]
+fn a_default_route_is_a_way_out() {
+    let proc = Folder::new("online");
+    let head = "Iface\tDestination\tGateway \tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\n";
+    let lan = "wlan0\t0001A8C0\t00000000\t0001\t0\t0\t600\t00FFFFFF\t0\t0\t0\n";
+    let own = "00000000000000000000000000000000 00 00000000000000000000000000000000 00 00000000000000000000000000000000 ffffffff 00000001 00000000 00200200       lo\n";
+    assert!(!online_in(&proc.0));
+    proc.write("net/route", &format!("{head}{lan}"));
+    proc.write("net/ipv6_route", own);
+    assert!(!online_in(&proc.0));
+    proc.write("net/ipv6_route", &own.replace("lo", "wlan0"));
+    assert!(online_in(&proc.0));
+    proc.write("net/ipv6_route", own);
+    let way = "wlan0\t00000000\t0101A8C0\t0003\t0\t0\t600\t00000000\t0\t0\t0\n";
+    proc.write("net/route", &format!("{head}{way}{lan}"));
+    assert!(online_in(&proc.0));
+}
+
+#[cfg(unix)]
+mod unix {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn block_on<F: Future>(f: F) -> F::Output {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, f)
+    }
+
+    /// A console whose `flatpak` is `script`.
+    fn console(folder: &Folder, script: &str) -> System {
+        let languages =
+            r#"[ "$1" = config ] && { echo 'languages: *unset* (default: pl)'; exit; }"#;
+        folder.write("flatpak", &format!("#!/bin/sh\n{languages}\n{script}\n"));
+        let program = folder.0.join("flatpak");
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        System {
+            program,
+            system_dir: folder.0.join("system"),
+            ..System::new(folder.0.clone())
+        }
+    }
+
+    struct Say(bool, Vec<Progress>);
+    impl Watcher for Say {
+        fn agree(&mut self, _plan: &Plan) -> bool {
+            self.0
+        }
+        fn progress(&mut self, progress: Progress) {
+            self.1.push(progress);
+        }
+    }
+
+    const ASKS: &str = r#"
+[ -t 0 ] && [ -t 1 ] || exit 9
+printf 'Do you want to install it? [Y/n]: '; read a; [ "$a" = y ] || exit 8
+printf '\nReplace? [Y/n]: '; read a; [ "$a" = n ] || exit 7
+printf ' 1.\t \tio.x.One\tstable\tu\tlab\t< 2 MB\n\nProceed with these changes to the user installation? [Y/n]: '
+read a; echo "$a" > answer
+[ "$a" = y ] || exit 1
+printf 'Updating 1/1\342'; sleep 0.1; printf '\200\246 50%%\nUpdating 1/1… 100%%\n'"#;
+
+    #[test]
+    fn flatpak_is_asked_and_answered_on_a_terminal() {
+        let folder = Folder::new("asks");
+        let script = format!("cd '{}'\n{ASKS}", folder.0.display());
+        let console = console(&folder, &script);
+        for yes in [true, false] {
+            let mut say = Say(yes, vec![]);
+            let outcome = block_on(console.update(Scope::User, &[], &mut say)).unwrap();
+            assert!(outcome.understood);
+            assert_eq!(outcome.finished, yes);
+            assert_eq!(outcome.plan.steps.len(), 1);
+            let answer = std::fs::read_to_string(folder.0.join("answer")).unwrap();
+            assert_eq!(answer.trim(), if yes { "y" } else { "n" });
+            let percents: Vec<u8> = say.1.iter().map(|p| p.percent).collect();
+            assert_eq!(percents, if yes { vec![50, 100] } else { vec![] });
+        }
+    }
+
+    #[test]
+    fn an_answer_that_is_not_understood_is_not_up_to_date() {
+        let folder = Folder::new("odd");
+        let odd = console(&folder, "echo 'error: something new' >&2; echo hello");
+        let outcome = block_on(odd.update(Scope::User, &[], &mut Look)).unwrap();
+        assert!(!outcome.understood && !outcome.finished);
+        assert!(outcome.errors.contains("something new"));
+        let done = console(&folder, "echo 'Nothing to update.'");
+        let outcome = block_on(done.update(Scope::User, &[], &mut Look)).unwrap();
+        assert!(outcome.understood && outcome.plan.steps.is_empty());
+    }
+
+    #[test]
+    fn only_silence_ends_a_download() {
+        let folder = Folder::new("silence");
+        let ask = "printf ' 1.\\t \\tio.x.One\\tstable\\tu\\tlab\\t1 MB\\nProceed with these changes to the user installation? [Y/n]: '; read a";
+        let slow =
+            format!("{ask}; for i in 1 2 3 4 5 6 7 8; do echo 'Updating 1/1… 1%'; sleep 0.1; done");
+        let mut system = console(&folder, &slow);
+        system.silence = Duration::from_millis(400);
+        let outcome = block_on(system.update(Scope::User, &[], &mut Say(true, vec![]))).unwrap();
+        assert!(outcome.finished);
+        let mut system = console(
+            &folder,
+            &format!(
+                "{ask}; echo $$ > '{}/pid'; exec sleep 30",
+                folder.0.display()
+            ),
+        );
+        system.silence = Duration::from_millis(400);
+        let e = block_on(system.update(Scope::User, &[], &mut Say(true, vec![]))).unwrap_err();
+        assert!(e.is_refusal() && e.message().contains("no progress"));
+        let pid = std::fs::read_to_string(folder.0.join("pid")).unwrap();
+        assert!(!PathBuf::from(format!("/proc/{}", pid.trim())).exists());
+        let mut system = console(&folder, "exec sleep 30");
+        system.patience = Duration::from_millis(200);
+        let e = block_on(system.update(Scope::User, &[], &mut Look)).unwrap_err();
+        assert!(e.message().contains("did not answer in time"));
+    }
+
+    #[test]
+    fn a_slow_catalogue_does_not_take_the_answer_back() {
+        let folder = Folder::new("catalogue");
+        let mut system = console(
+            &folder,
+            "echo 'Nothing to update.'; echo late >&2; exec sleep 30",
+        );
+        system.patience = Duration::from_millis(400);
+        let outcome = block_on(system.update(Scope::User, &[], &mut Look)).unwrap();
+        assert!(outcome.understood && !outcome.finished);
+        assert_eq!(outcome.errors, "late\n");
+    }
+
+    #[test]
+    fn a_text_that_only_looks_like_a_question_gets_no_answer() {
+        let folder = Folder::new("forged");
+        let row = r"printf ' 1.\t \tio.x.One\tstable\tu\tlab\t1 MB\n'";
+        let ask = "printf 'Proceed with these changes to the user installation? [Y/n]: '";
+        // a source's own words, cut off right there, and then the real question
+        let script = format!(
+            "{ask}; sleep 0.05; echo; {row}; {ask}; read a; echo \"$a\" > '{0}/a'; read b; echo \"$b\" > '{0}/b'",
+            folder.0.display()
+        );
+        let system = console(&folder, &format!("{script} "));
+        let look = block_on(async {
+            tokio::time::timeout(
+                Duration::from_secs(2),
+                system.update(Scope::User, &[], &mut Look),
+            )
+            .await
+        });
+        assert!(look.is_err()); // it still waits for a second answer
+        assert_eq!(std::fs::read_to_string(folder.0.join("a")).unwrap(), "n\n");
+        // no table, or an odd one: nothing to agree to
+        for odd in ["true", r"printf ' 2.\t \tio.x.One\tstable\tr\n'"] {
+            let script = format!(
+                "{odd}; {ask}; read a; echo \"$a\" > '{}/a'",
+                folder.0.display()
+            );
+            let system = console(&folder, &script);
+            let outcome =
+                block_on(system.update(Scope::User, &[], &mut Say(true, vec![]))).unwrap();
+            assert!(!outcome.understood && !outcome.finished);
+            assert_eq!(std::fs::read_to_string(folder.0.join("a")).unwrap(), "n\n");
+        }
+    }
+
+    #[test]
+    fn a_source_cannot_say_that_there_is_nothing_to_do() {
+        let folder = Folder::new("nothing");
+        let garbled = r"printf ' 1.\tx\nNothing to update.\n 1.\t \tio.x.One\tstable\tr\nProceed with these changes to the user installation? [Y/n]: '; read a";
+        let reason = r"printf 'Info: app io.x.One branch stable is end-of-life, with reason:\n   x\nNothing to update.\n'";
+        for (script, understood) in [
+            (garbled.to_owned(), false),
+            (format!("{reason}; exit 1"), false),
+            (reason.to_owned(), true),
+            ("echo 'Nothing to update.'; exit 1".to_owned(), true),
+        ] {
+            let system = console(&folder, &script);
+            let outcome = block_on(system.update(Scope::User, &[], &mut Look)).unwrap();
+            assert_eq!(outcome.understood, understood, "{script}");
+            if script == garbled {
+                assert!(crate::parse::explain(&outcome.errors).contains("does not look right"));
+            }
+        }
+    }
+
+    #[test]
+    fn a_language_is_named_only_when_flatpak_knows_none() {
+        let folder = Folder::new("language");
+        let mut system = console(&folder, "");
+        system.locale = folder.0.join("locale.conf");
+        let update = |default: &str| {
+            let script = format!(
+                "#!/bin/sh\n[ \"$1\" = config ] && {{ echo 'languages: *unset* (default: {default})'; exit; }}\nenv > '{}/env'; echo 'Nothing to update.'",
+                folder.0.display()
+            );
+            folder.write("flatpak", &script);
+            block_on(system.update(Scope::User, &[], &mut Look)).unwrap();
+            std::fs::read_to_string(folder.0.join("env")).unwrap()
+        };
+        let env = update("pl");
+        assert!(env.contains("LC_ALL=C.UTF-8") && !env.contains("LANG="));
+        assert!(update("*all*").contains("LANG=en_US.UTF-8"));
+        folder.write("locale.conf", "LC_TIME=x\nLANG=\"de_DE.UTF-8\"\n");
+        let env = update("*all*");
+        assert!(env.contains("LANG=de_DE.UTF-8") && env.contains("LC_MESSAGES=C.UTF-8"));
+        assert!(!env.contains("LC_ALL"));
+    }
+
+    #[test]
+    fn a_missing_flatpak_has_its_own_name() {
+        let folder = Folder::new("missing");
+        let mut system = console(&folder, "");
+        system.program = folder.0.join("nothing");
+        let e = block_on(system.list(Scope::User)).unwrap_err();
+        assert_eq!(e.name(), NO_FLATPAK);
+        let e = block_on(system.update(Scope::User, &[], &mut Look)).unwrap_err();
+        assert_eq!(e.name(), NO_FLATPAK);
+    }
+
+    #[test]
+    fn the_environment_is_clean_and_the_refs_are_arguments() {
+        let folder = Folder::new("env");
+        let script = format!(
+            "env > '{0}/env'; printf '%s\\n' \"$@\" > '{0}/args'; echo '[]'",
+            folder.0.display()
+        );
+        let system = console(&folder, &script);
+        assert_eq!(block_on(system.offers(Scope::System, "-x")), Ok(vec![]));
+        let env = std::fs::read_to_string(folder.0.join("env")).unwrap();
+        assert!(
+            env.contains("LC_ALL=C.UTF-8")
+                && !env.contains("CARGO")
+                && !env.contains("FLATPAK_USER_DIR")
+        );
+        let args = std::fs::read_to_string(folder.0.join("args")).unwrap();
+        assert!(args.ends_with("--\n-x\n"));
+        // whose apps use the system's runtimes
+        folder.write(".local/share/flatpak/repo/config", "");
+        block_on(system.list(Scope::System)).unwrap();
+        let env = std::fs::read_to_string(folder.0.join("env")).unwrap();
+        assert!(env.contains(&format!(
+            "FLATPAK_USER_DIR={}/.local/share/flatpak",
+            folder.0.display()
+        )));
+    }
+
+    /// Run by check-rust.sh as root.
+    #[test]
+    #[ignore = "needs root"]
+    fn owners_of_the_users_installation_stay_the_user() {
+        use std::os::unix::fs::{MetadataExt, chown};
+        let uid: u32 = std::env::var("UNPRIVILEGED_UID").unwrap().parse().unwrap();
+        let folder = Folder::new("owner");
+        let script = format!(
+            "id -u > '{0}/uid'; id -G > '{0}/groups'; echo '[]'",
+            folder.0.display()
+        );
+        let system = console(&folder, &script);
+        chown(&folder.0, Some(uid), Some(uid)).unwrap();
+        block_on(system.list(Scope::User)).unwrap();
+        assert_eq!(std::fs::metadata(folder.0.join("uid")).unwrap().uid(), uid);
+        let groups = std::fs::read_to_string(folder.0.join("groups")).unwrap();
+        assert_eq!(groups.trim(), uid.to_string());
+        for file in ["uid", "groups"] {
+            std::fs::remove_file(folder.0.join(file)).unwrap();
+        }
+        block_on(system.list(Scope::System)).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(folder.0.join("uid"))
+                .unwrap()
+                .trim(),
+            "0"
+        );
+    }
+}

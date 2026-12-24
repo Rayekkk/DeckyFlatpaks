@@ -1,0 +1,1304 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
+
+//! What the panel's calls do, and the loop that checks and updates in the background. One operation runs at a time and
+//! belongs to the backend: the panel only shows it, open or closed.
+
+use std::cell::{Cell, RefCell};
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::time::Duration;
+
+use dk::fs::{Json, load_json, sweep_temp, write_json};
+use dk::plugin::{emit, info, warn};
+use dk::rpc::ok;
+use dk::update::{Channel, Config, Updates};
+use dk::{Error, Value, json};
+use serde::Serialize;
+
+use crate::console::{Console, Look, NO_FLATPAK, Outcome, Scope, Watcher};
+use crate::parse::{Installed, Op, Plan, Progress, explain, parse_unchecked};
+use crate::state::{Checked, Found, Settings, app_key, assemble, installed_for, merge, parse_key};
+
+/// The console has better things to do right after its start.
+const FIRST: Duration = Duration::from_secs(90);
+/// How often the plugin looks whether something is due. Short, because sleep stops this clock.
+const TICK: Duration = Duration::from_secs(300);
+const HOUR: i64 = 3600;
+/// Opening the panel checks again when the last check is older.
+const FRESH: i64 = 600;
+
+const REPOSITORY: &str = "Rayekkk/DeckyFlatpaks";
+/// The folder inside the release ZIP, and the start of its name.
+const FOLDER: &str = "DeckyFlatpaks";
+const NO_HOME: &str = "Decky did not say where your home folder is.";
+const BUSY: &str = "Something else is still running. Wait until it is done.";
+const GONE: &str = "This update is not on the list any more. Check for updates again.";
+const MISSING: &str = "Flatpak is not installed on this console.";
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Kind {
+    Check,
+    Update,
+    Unused,
+    Remove,
+}
+
+/// What runs now.
+#[derive(Clone, Debug, Serialize)]
+pub struct Job {
+    pub kind: Kind,
+    pub key: String,
+    pub name: String,
+    pub index: usize,
+    pub total: usize,
+    /// Of the current item; none before its download starts.
+    pub percent: Option<u8>,
+    pub stopping: bool,
+    /// Started by the plugin itself.
+    pub auto: bool,
+}
+
+/// How an item of the last run ended.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Done {
+    pub key: String,
+    pub name: String,
+    pub ok: bool,
+    pub error: String,
+    /// The app ran meanwhile: the new version starts with it the next time.
+    pub restart: bool,
+}
+
+/// An add-on nothing uses.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Unused {
+    pub scope: Scope,
+    pub id: String,
+    pub branch: String,
+    pub name: String,
+    pub size: u64,
+}
+
+pub struct Service<C> {
+    console: C,
+    settings: RefCell<Settings>,
+    checked: RefCell<Checked>,
+    job: RefCell<Option<Job>>,
+    results: RefCell<Vec<Done>>,
+    unused: RefCell<Option<Vec<Unused>>>,
+    /// For the panel's side, which may not be loaded yet.
+    notices: RefCell<Vec<Value>>,
+    /// Updates that ended either way or were stopped: not started by the plugin again before its next
+    /// check, or for as long as it checks. With the time, because looking at the panel puts that check off.
+    tried: RefCell<BTreeMap<String, i64>>,
+    /// Checked since the start. A run cut short may have changed what the saved check says.
+    fresh: Cell<bool>,
+    /// settings.json is there but could not be read: nothing is saved over it until it can be.
+    unread: Cell<bool>,
+    path: PathBuf,
+    cache: PathBuf,
+    version: String,
+    home: PathBuf,
+    updates: Option<Updates>,
+}
+
+/// Holds the one place for an operation; gives it back however the operation ends.
+struct Running<'a, C>(&'a Service<C>);
+
+impl<C> Drop for Running<'_, C> {
+    fn drop(&mut self) {
+        self.0.job.borrow_mut().take();
+        emit("changed", vec![]);
+    }
+}
+
+/// Agrees to a plan that asks for no more than the user saw.
+struct Consent<'a> {
+    id: &'a str,
+    name: &'a str,
+    /// The permissions the user saw, and whether they accepted them.
+    shown: &'a [String],
+    accepted: bool,
+    refused: Option<String>,
+    sizes: Vec<u64>,
+    percent: u8,
+    report: &'a dyn Fn(u8),
+}
+
+impl Watcher for Consent<'_> {
+    fn agree(&mut self, plan: &Plan) -> bool {
+        let wanted: Vec<&String> = plan.permissions.values().flatten().collect();
+        self.refused = if let Some(new) = plan.replaced.get(self.id) {
+            Some(format!("{} is replaced by {new}.", self.name))
+        } else if wanted.iter().any(|w| !self.shown.contains(w)) {
+            Some(
+                "It asks for more permissions than the list showed. Look at them and try again."
+                    .into(),
+            )
+        } else if !wanted.is_empty() && !self.accepted {
+            Some("It asks for new permissions. Update it on its own page.".into())
+        } else {
+            None
+        };
+        self.sizes = plan.steps.iter().map(|step| step.size).collect();
+        if self.refused.is_none() {
+            (self.report)(0);
+        }
+        self.refused.is_none()
+    }
+
+    fn progress(&mut self, progress: Progress) {
+        let percent = overall(&self.sizes, progress);
+        if percent > self.percent {
+            self.percent = percent;
+            (self.report)(percent);
+        }
+    }
+}
+
+/// The percent of the whole transaction, by what is left to download.
+fn overall(sizes: &[u64], progress: Progress) -> u8 {
+    let whole: u128 = sizes.iter().map(|size| u128::from(*size)).sum();
+    let (done, whole) = if whole == 0 || sizes.len() != progress.of {
+        let steps = 100 * (progress.step as u128 - 1) + u128::from(progress.percent);
+        (steps, progress.of as u128)
+    } else {
+        let before: u128 = sizes[..progress.step - 1]
+            .iter()
+            .map(|s| u128::from(*s))
+            .sum();
+        let now = u128::from(sizes[progress.step - 1]) * u128::from(progress.percent);
+        (100 * before + now, whole)
+    };
+    u8::try_from(done / whole).unwrap_or(100).min(100)
+}
+
+/// Agrees to remove exactly what the user saw.
+struct Exactly {
+    wanted: BTreeSet<(String, String)>,
+    differs: bool,
+}
+
+impl Watcher for Exactly {
+    fn agree(&mut self, plan: &Plan) -> bool {
+        let steps = plan.steps.iter();
+        let listed: BTreeSet<_> = steps.map(|s| (s.id.clone(), s.branch.clone())).collect();
+        self.differs = listed != self.wanted || plan.steps.iter().any(|s| s.op != Op::Remove);
+        !self.differs
+    }
+}
+
+/// The parts of `plan` that are not in place afterwards, by their id.
+fn unfinished(
+    plan: &Plan,
+    before: &[Installed],
+    after: &[Installed],
+    finished: bool,
+) -> Vec<String> {
+    let missing = plan.steps.iter().filter(|step| {
+        let now = installed_for(after, step);
+        match step.op {
+            Op::Remove => false, // an add-on nothing needs any more: Flatpak takes it with the next update
+            Op::Install => now.is_none(),
+            Op::Update => {
+                let same = now.map(|i| &i.commit) == installed_for(before, step).map(|i| &i.commit);
+                // translations also "update" to the same build, when only another language is added
+                now.is_none_or(|i| same && (i.app || !finished))
+            }
+        }
+    });
+    missing.map(|step| step.id.clone()).collect()
+}
+
+impl<C: Console + 'static> Service<C> {
+    pub fn new(console: C, settings: &Path, data: &Path, version: String, home: &Path) -> Self {
+        Self {
+            console,
+            settings: RefCell::default(),
+            checked: RefCell::default(),
+            job: RefCell::default(),
+            results: RefCell::default(),
+            unused: RefCell::default(),
+            notices: RefCell::default(),
+            tried: RefCell::default(),
+            fresh: Cell::new(false),
+            unread: Cell::new(false),
+            path: settings.join("settings.json"),
+            cache: data.join("last-check.json"),
+            updates: updater(home, &version),
+            version,
+            home: home.to_owned(),
+        }
+    }
+
+    /// Takes over the settings and the last check. A run cut short leaves nothing to take over: Flatpak is asked again.
+    pub fn start(&self) {
+        for folder in [&self.path, &self.cache]
+            .map(|path| path.parent())
+            .into_iter()
+            .flatten()
+        {
+            if folder.is_dir()
+                && let Err(e) = sweep_temp(folder)
+            {
+                warn!("leftover files not removed: {}", e.shown());
+            }
+        }
+        match self.load() {
+            Ok(settings) => *self.settings.borrow_mut() = settings,
+            Err(e) => {
+                warn!("settings not read: {}", e.shown());
+                self.unread.set(true);
+            }
+        }
+        match load_json(&self.cache, json!({}), &Json::default()) {
+            // only shown, and checked again before anything is done with it
+            Ok(saved) => {
+                *self.checked.borrow_mut() =
+                    serde_json::from_value(saved.value).unwrap_or_default();
+            }
+            Err(e) => warn!("the last check not read: {}", e.shown()),
+        }
+        info!("started");
+    }
+
+    pub fn stop(&self) {
+        // a running flatpak ends with the plugin (`die_with_plugin`)
+        if let Some(updates) = &self.updates {
+            updates.close();
+        }
+    }
+
+    fn load(&self) -> Result<Settings, Error> {
+        let options = Json {
+            validate: Some(&dk::json::require_object),
+            ..Json::default()
+        };
+        let loaded = load_json(&self.path, json!({}), &options)?;
+        if !loaded.detail.is_empty() {
+            warn!("settings: {}", loaded.detail);
+        }
+        Ok(Settings::load(&loaded.value))
+    }
+
+    /// Saves the settings after `change`, then keeps them: a failed save changes nothing.
+    fn apply(
+        &self,
+        change: impl FnOnce(&mut Settings) -> Result<(), Error>,
+    ) -> Result<Value, Error> {
+        let mut next = if self.unread.get() {
+            self.load().map_err(|e| {
+                warn!("settings not read: {}", e.shown());
+                Error::refusal("Settings could not be read. The existing file was kept.")
+            })?
+        } else {
+            self.settings.borrow().clone()
+        };
+        change(&mut next)?;
+        write_json(&self.path, &next.saved(), &Json::default()).map_err(|e| match e.errno() {
+            Some(code) => {
+                warn!("settings not saved: {}", e.shown());
+                let why = dk::strerror(code);
+                Error::refusal(format!("The change could not be saved: {why}."))
+            }
+            None => e,
+        })?;
+        *self.settings.borrow_mut() = next;
+        self.unread.set(false);
+        emit("changed", vec![]);
+        self.answer()
+    }
+
+    fn save_check(&self) {
+        let saved = json!(*self.checked.borrow());
+        if let Err(e) = write_json(&self.cache, &saved, &Json::default()) {
+            warn!("the last check not saved: {}", e.shown());
+        }
+    }
+
+    pub fn public(&self) -> Value {
+        let settings = self.settings.borrow();
+        let checked = self.checked.borrow();
+        let skipped = |key: &str| settings.skipped.contains_key(key);
+        let all = Scope::ALL.map(|scope| (scope, checked.found(scope)));
+        let twice = |id: &str| twice(&checked, id);
+        let apps: Vec<Value> = checked
+            .apps()
+            .map(|(scope, app)| {
+                json!({
+                    "key": app.key, "scope": scope, "both": twice(&app.id), "id": app.id, "name": app.name,
+                    "version": app.version, "new_version": app.new_version, "size": app.size,
+                    "permissions": app.permissions, "replaced": app.replaced, "held": app.held,
+                    "skipped": skipped(&app.key),
+                })
+            })
+            .collect();
+        let addons: Vec<Value> = all
+            .iter()
+            .filter(|(_, found)| !found.addons.is_empty())
+            .map(|(scope, found)| {
+                let items = found.addons.iter().map(|a| {
+                    json!({"ref": a.full_ref, "name": a.name, "version": a.version,
+                        "new_version": a.new_version, "size": a.size})
+                });
+                json!({"key": addons_key(*scope), "scope": scope, "items": items.collect::<Vec<_>>()})
+            })
+            .collect();
+        let mut installed: BTreeMap<&str, Value> = BTreeMap::new();
+        for (key, name) in &settings.skipped {
+            let known = json!({"key": key, "name": name, "both": false, "skipped": true, "installed": false,
+                "scope": parse_key(key).map(|(scope, _)| scope)});
+            installed.insert(key, known);
+        }
+        for (scope, found) in &all {
+            for app in &found.installed {
+                let known = json!({"key": app.key, "name": app.name, "scope": scope, "both": twice(&app.id),
+                    "skipped": skipped(&app.key), "installed": true});
+                installed.insert(&app.key, known);
+            }
+        }
+        let mut installed: Vec<Value> = installed.into_values().collect();
+        installed.sort_by_key(|app| app["name"].as_str().unwrap_or_default().to_lowercase());
+        let problems: Vec<&String> = all.iter().flat_map(|(_, f)| &f.problems).collect();
+        let held: Vec<&String> = all.iter().flat_map(|(_, f)| &f.held).collect();
+        json!({
+            "version": self.version,
+            "home": self.home,
+            "settings": {"interval": settings.interval, "notify": settings.notify, "auto": settings.auto},
+            "apps": apps,
+            "addons": addons,
+            "held_addons": held,
+            "installed": installed,
+            "problems": problems,
+            "error": checked.error,
+            "checked_at": checked.checked_at,
+            "tried_at": checked.tried_at,
+            "now": self.console.now(),
+            "job": *self.job.borrow(),
+            "results": *self.results.borrow(),
+            "unused": *self.unused.borrow(),
+        })
+    }
+
+    fn answer(&self) -> Result<Value, Error> {
+        Ok(ok(Some(self.public())))
+    }
+
+    fn begin(&self, kind: Kind, auto: bool) -> Result<Running<'_, C>, Error> {
+        let mut job = self.job.borrow_mut();
+        if job.is_some() {
+            return Err(Error::refusal(BUSY));
+        }
+        *job = Some(Job {
+            kind,
+            key: String::new(),
+            name: String::new(),
+            index: 0,
+            total: 0,
+            percent: None,
+            stopping: false,
+            auto,
+        });
+        drop(job);
+        emit("changed", vec![]);
+        Ok(Running(self))
+    }
+
+    fn change_job(&self, change: impl FnOnce(&mut Job)) {
+        if let Some(job) = self.job.borrow_mut().as_mut() {
+            change(job);
+            emit("progress", vec![json!(job)]);
+        }
+    }
+
+    // ---- checking ----
+
+    /// Asks both installations again. What did not answer keeps what was known, and says so.
+    async fn check_all(&self) {
+        let now = self.console.now();
+        let mut errors = vec![];
+        let mut answers = 0;
+        for scope in Scope::ALL {
+            if !self.console.exists(scope) {
+                *self.checked.borrow_mut().found_mut(scope) = Found::default();
+                continue;
+            }
+            match self.check_one(scope).await {
+                Ok(found) => {
+                    // an empty installation asked nobody
+                    answers += usize::from(found.is_some());
+                    *self.checked.borrow_mut().found_mut(scope) = found.unwrap_or_default();
+                }
+                Err(e) => {
+                    let why = match e.name() {
+                        NO_FLATPAK => MISSING.to_owned(),
+                        _ if e.is_refusal() => e.message().to_owned(),
+                        _ => explain(&format!(
+                            "error: {}",
+                            e.message().trim_start_matches("error: ")
+                        )),
+                    };
+                    warn!(
+                        "check of the {} installation: {}",
+                        scope.as_str(),
+                        first_line(&e)
+                    );
+                    let place = match scope {
+                        Scope::System => "The system's apps were not checked.",
+                        Scope::User => "Your own apps were not checked.",
+                    };
+                    self.checked.borrow_mut().found_mut(scope).problems =
+                        vec![format!("{place} {why}")];
+                    errors.push(why);
+                }
+            }
+        }
+        if self.lacks_flatpak() {
+            errors.push(MISSING.to_owned());
+        }
+        self.fresh.set(true);
+        let mut checked = self.checked.borrow_mut();
+        checked.tried_at = now;
+        checked.error = match errors.pop() {
+            Some(why) if answers == 0 => why,
+            _ => String::new(),
+        };
+        if checked.error.is_empty() {
+            checked.answered_at = now;
+            if checked.system.problems.is_empty() && checked.user.problems.is_empty() {
+                checked.checked_at = now;
+            }
+        }
+        drop(checked);
+        self.save_check();
+    }
+
+    /// Neither an installation nor the program: nothing that is asked would say so.
+    fn lacks_flatpak(&self) -> bool {
+        !Scope::ALL.iter().any(|scope| self.console.exists(*scope)) && !self.console.has_flatpak()
+    }
+
+    /// `None`: nothing is installed there.
+    async fn check_one(&self, scope: Scope) -> Result<Option<Found>, Error> {
+        let installed = self.console.list(scope).await?;
+        if installed.is_empty() {
+            return Ok(None);
+        }
+        let mut problems = vec![];
+        let mut broken = vec![];
+        let whole = self.console.update(scope, &[], &mut Look).await?;
+        let (plan, errors) = if whole.understood {
+            (whole.plan, whole.errors)
+        } else {
+            let (plan, errors, failed) = self.check_apart(scope, &installed, whole).await?;
+            for (name, id, why) in failed {
+                problems.push(format!("{name} could not be checked. {why}"));
+                broken.push(id);
+            }
+            (plan, errors)
+        };
+        let unchecked = parse_unchecked(&errors);
+        let origin = |full_ref: &String| {
+            let known = installed.iter().find(|i| i.full_ref() == *full_ref);
+            known.map(|i| i.origin.as_str()).unwrap_or("Its source")
+        };
+        let mut silent: BTreeMap<&str, usize> = BTreeMap::new();
+        for full_ref in &unchecked {
+            *silent.entry(origin(full_ref)).or_default() += 1;
+        }
+        if unchecked.len() >= installed.len() {
+            let names: Vec<&str> = silent.into_keys().collect();
+            return Err(Error::refusal(format!(
+                "No answer from {}. Check the internet connection.",
+                names.join(" and ")
+            )));
+        }
+        problems.extend(silent.iter().map(|(source, count)| {
+            let what = if *count == 1 {
+                "1 item was"
+            } else {
+                &format!("{count} items were")
+            };
+            format!("No answer from {source}, so {what} not checked.")
+        }));
+        let masks = self.console.has_masks(scope).await.unwrap_or_else(|e| {
+            warn!("masks not read: {}", first_line(&e));
+            false
+        });
+        let mut offers = vec![];
+        if masks || !plan.steps.is_empty() {
+            let mut sources: Vec<&str> = installed.iter().map(|i| i.origin.as_str()).collect();
+            sources.sort_unstable();
+            sources.dedup();
+            // a name that Flatpak could take for a file or an option is not asked for
+            let asked =
+                |s: &&str| !s.is_empty() && !silent.contains_key(s) && !s.contains(['/', ':']);
+            for source in sources.into_iter().filter(asked) {
+                match self.console.offers(scope, source).await {
+                    Ok(more) => offers.extend(more),
+                    // only the new versions' names are missing then
+                    Err(e) => warn!("versions of {source} not read: {}", first_line(&e)),
+                }
+            }
+        }
+        let mut found = assemble(scope, &installed, &plan, &offers, masks, &unchecked);
+        // its translations alone may have an update, which would only fail with the app
+        found.apps.retain(|app| !broken.contains(&app.id));
+        found.problems.extend(problems);
+        self.keep_unchecked(scope, &mut found, &installed, &unchecked);
+        Ok(Some(found))
+    }
+
+    /// One app Flatpak cannot plan for (its runtime is offered nowhere) stops the whole plan: asks for each app alone.
+    /// Also gives the name, the id and the reason of each that failed.
+    async fn check_apart(
+        &self,
+        scope: Scope,
+        installed: &[Installed],
+        whole: Outcome,
+    ) -> Result<(Plan, String, Vec<(String, String, String)>), Error> {
+        let mut plans = vec![];
+        let mut failed = vec![];
+        let mut errors = String::new();
+        let addons: Vec<String> = installed
+            .iter()
+            .filter(|i| !i.app)
+            .map(Installed::full_ref)
+            .collect();
+        let mut groups: Vec<(Option<&Installed>, Vec<String>)> = installed
+            .iter()
+            .filter(|i| i.app)
+            .map(|i| (Some(i), vec![i.full_ref()]))
+            .collect();
+        if groups.is_empty() {
+            return Err(Error::other(whole.errors));
+        }
+        if !addons.is_empty() {
+            groups.push((None, addons));
+        }
+        for (app, refs) in &groups {
+            let outcome = self.console.update(scope, refs, &mut Look).await?;
+            if outcome.understood {
+                plans.push(outcome.plan);
+                errors.push_str(&outcome.errors);
+            } else {
+                let (name, id) = app.map_or(("Add-ons", ""), |app| (&app.name, &app.id));
+                failed.push((name.into(), id.into(), explain(&outcome.errors)));
+            }
+        }
+        if plans.is_empty() {
+            return Err(Error::other(whole.errors));
+        }
+        Ok((merge(plans), errors, failed))
+    }
+
+    /// An update that was known stays on the list while its source does not answer.
+    fn keep_unchecked(
+        &self,
+        scope: Scope,
+        found: &mut Found,
+        installed: &[Installed],
+        unchecked: &[String],
+    ) {
+        let checked = self.checked.borrow();
+        let old = checked.found(scope);
+        let still = |full_ref: &str, version: &str| {
+            unchecked.iter().any(|r| r == full_ref)
+                && installed
+                    .iter()
+                    .any(|i| i.full_ref() == full_ref && i.version == version)
+        };
+        for app in &old.apps {
+            let full_ref = app.key.split_once(':').map_or("", |(_, full_ref)| full_ref);
+            if still(full_ref, &app.version) && !found.apps.iter().any(|a| a.key == app.key) {
+                found.apps.push(app.clone());
+            }
+        }
+        for addon in &old.addons {
+            if still(&addon.full_ref, &addon.version)
+                && !found.addons.iter().any(|a| a.full_ref == addon.full_ref)
+            {
+                found.addons.push(addon.clone());
+            }
+        }
+    }
+
+    // ---- updating ----
+
+    /// Everything "Update all" and an automatic update stand for, in order: apps, then add-ons.
+    fn queue(&self, wanted: impl Fn(&crate::state::App) -> bool) -> Vec<String> {
+        let (checked, settings) = (self.checked.borrow(), self.settings.borrow());
+        let apps = checked.apps().map(|(_, app)| app);
+        let apps =
+            apps.filter(|a| a.possible() && !settings.skipped.contains_key(&a.key) && wanted(a));
+        let addons = Scope::ALL
+            .into_iter()
+            .filter(|scope| !checked.found(*scope).addons.is_empty());
+        apps.map(|app| app.key.clone())
+            .chain(addons.map(addons_key))
+            .collect()
+    }
+
+    /// What an entry is called, `None` once it is not on the list.
+    fn name_of(&self, key: &str) -> Option<String> {
+        let checked = self.checked.borrow();
+        let listed = |scope: &Scope| !checked.found(*scope).addons.is_empty();
+        let addons = |scope: &Scope| key == addons_key(*scope) && listed(scope);
+        if let Some(scope) = Scope::ALL.into_iter().find(addons) {
+            return Some(name_in("Add-ons", scope, Scope::ALL.iter().all(listed)));
+        }
+        checked
+            .apps()
+            .find(|(_, app)| app.key == key)
+            .map(|(scope, app)| name_in(&app.name, scope, twice(&checked, &app.id)))
+    }
+
+    /// What tells this update from a later one of the same entry; add-ons have one each.
+    fn identities(&self, key: &str) -> Vec<String> {
+        let checked = self.checked.borrow();
+        if let Some((_, app)) = checked.apps().find(|(_, app)| app.key == key) {
+            return vec![app.identity()];
+        }
+        let of_scope = |i: &String| key.split(':').next() == i.split(':').next();
+        checked
+            .news(|_| false)
+            .into_iter()
+            .filter(of_scope)
+            .collect()
+    }
+
+    fn try_later(&self, identities: Vec<String>) {
+        let now = self.console.now();
+        let identities = identities.into_iter().map(|identity| (identity, now));
+        self.tried.borrow_mut().extend(identities);
+    }
+
+    fn is_tried(&self, identity: &str) -> bool {
+        let interval = self.settings.borrow().interval;
+        let tried = self.tried.borrow();
+        tried
+            .get(identity)
+            .is_some_and(|at| !self.passed(*at, interval * HOUR))
+    }
+
+    /// Updates `keys` one after another; one that fails does not stop the others. Whether any was started.
+    async fn run_queue(&self, keys: &[String], accepted: bool, auto: bool) -> bool {
+        // now, while everything that needs telling apart is on the list
+        let names: Vec<Option<String>> = keys.iter().map(|key| self.name_of(key)).collect();
+        let mut started = false;
+        for (index, (key, name)) in keys.iter().zip(names).enumerate() {
+            if self.job.borrow().as_ref().is_some_and(|job| job.stopping) {
+                // the user wants an end, so the plugin does not go on by itself either
+                let rest = keys[index..].iter().flat_map(|key| self.identities(key));
+                self.try_later(rest.collect());
+                break;
+            }
+            let Some(name) = name.filter(|_| self.name_of(key).is_some()) else {
+                continue;
+            };
+            if auto && (!self.still_wanted(key) || self.must_wait(key).await) {
+                continue;
+            }
+            if !started {
+                started = true;
+                self.results.borrow_mut().clear();
+            }
+            self.change_job(|job| {
+                job.key.clone_from(key);
+                job.name.clone_from(&name);
+                job.index = index + 1;
+                job.total = keys.len();
+                job.percent = None;
+            });
+            let identities = self.identities(key);
+            let done = match self.update_one(key, &name, accepted).await {
+                Ok(restart) => {
+                    self.forget(key);
+                    Done {
+                        key: key.clone(),
+                        name,
+                        ok: true,
+                        error: String::new(),
+                        restart,
+                    }
+                }
+                Err(e) => {
+                    warn!("update of {key}: {}", first_line(&e));
+                    let error = match e.name() {
+                        NO_FLATPAK => MISSING.to_owned(),
+                        _ if e.is_refusal() => e.message().to_owned(),
+                        _ => explain(e.message()),
+                    };
+                    Done {
+                        key: key.clone(),
+                        name,
+                        ok: false,
+                        error,
+                        restart: false,
+                    }
+                }
+            };
+            self.try_later(identities);
+            self.results.borrow_mut().push(done);
+            emit("changed", vec![]);
+        }
+        started
+    }
+
+    /// The settings may have changed since the automatic update began.
+    fn still_wanted(&self, key: &str) -> bool {
+        let settings = self.settings.borrow();
+        settings.auto && settings.interval > 0 && !settings.skipped.contains_key(key)
+    }
+
+    /// An automatic update leaves a game and a running app alone.
+    async fn must_wait(&self, key: &str) -> bool {
+        if self.console.game().await {
+            return true;
+        }
+        let Some((_, full_ref)) = parse_key(key) else {
+            return false;
+        };
+        match self.console.running().await {
+            Ok(running) => running.contains(id_of(full_ref)),
+            Err(e) => {
+                warn!("running apps not read: {}", first_line(&e));
+                true
+            }
+        }
+    }
+
+    /// Updates one entry and looks whether it is really in place. The answer: its app has to be started again.
+    async fn update_one(&self, key: &str, name: &str, accepted: bool) -> Result<bool, Error> {
+        let app = parse_key(key);
+        let (scope, refs, shown) = {
+            let checked = self.checked.borrow();
+            match app {
+                Some((scope, full_ref)) => {
+                    let known = checked.apps().find(|(_, app)| app.key == key);
+                    let shown = known
+                        .map(|(_, app)| app.permissions.clone())
+                        .unwrap_or_default();
+                    (scope, vec![full_ref.to_owned()], shown)
+                }
+                None => {
+                    let scope = Scope::ALL
+                        .into_iter()
+                        .find(|scope| key == addons_key(*scope));
+                    let scope = scope.ok_or_else(|| Error::refusal(GONE))?;
+                    let addons = checked.found(scope).addons.iter();
+                    (scope, addons.map(|a| a.full_ref.clone()).collect(), vec![])
+                }
+            }
+        };
+        let before = self.console.list(scope).await?;
+        // the last check may be old: only what is still installed, and nothing but refs of this installation
+        let refs: Vec<String> = refs
+            .into_iter()
+            .filter(|r| before.iter().any(|i| i.full_ref() == *r))
+            .collect();
+        if refs.is_empty() {
+            return Err(Error::refusal("It is not installed any more."));
+        }
+        let report = |percent| self.change_job(|job| job.percent = Some(percent));
+        let mut consent = Consent {
+            id: app.map_or("", |(_, full_ref)| id_of(full_ref)),
+            name,
+            shown: &shown,
+            accepted,
+            refused: None,
+            sizes: vec![],
+            percent: 0,
+            report: &report,
+        };
+        let outcome = self.console.update(scope, &refs, &mut consent).await?;
+        if let Some(why) = consent.refused {
+            return Err(Error::refusal(why));
+        }
+        if !outcome.understood
+            || !parse_unchecked(&outcome.errors).is_empty() && outcome.plan.steps.is_empty()
+        {
+            return Err(Error::other(
+                match outcome.errors.contains("Treating remote fetch error") {
+                    true => "error: While fetching: no answer".to_owned(),
+                    false => outcome.errors,
+                },
+            ));
+        }
+        let after = self.console.list(scope).await?;
+        let mut left = unfinished(&outcome.plan, &before, &after, outcome.finished);
+        let silent = parse_unchecked(&outcome.errors);
+        let silent = before.iter().filter(|i| {
+            let full_ref = i.full_ref();
+            refs.contains(&full_ref) && silent.contains(&full_ref)
+        });
+        // the rest of the plan may have been done without them
+        left.extend(silent.map(|i| i.id.clone()));
+        if !left.is_empty() {
+            info!(
+                "not in place after the update of {key}: {}",
+                left.join(", ")
+            );
+            let id = app.map_or("", |(_, full_ref)| id_of(full_ref));
+            let why = explain(&outcome.errors);
+            return Err(Error::refusal(match app {
+                Some(_) if left.iter().any(|l| l == id) => why,
+                Some(_) => format!("It is updated, but not all of its add-ons are. {why}"),
+                None => {
+                    let name = |id: &String| {
+                        let known = before.iter().find(|i| i.id == *id);
+                        known.map_or_else(|| id.clone(), |i| i.name.clone())
+                    };
+                    let names: BTreeSet<String> = left.iter().map(name).collect();
+                    let names: Vec<String> = names.into_iter().collect();
+                    format!("Not in place: {}. {why}", names.join(", "))
+                }
+            }));
+        }
+        let Some((_, full_ref)) = app else {
+            return Ok(false);
+        };
+        let running = self.console.running().await.unwrap_or_default();
+        Ok(!outcome.plan.steps.is_empty() && running.contains(id_of(full_ref)))
+    }
+
+    /// Takes an updated entry off the list.
+    fn forget(&self, key: &str) {
+        let mut checked = self.checked.borrow_mut();
+        for scope in Scope::ALL {
+            let found = checked.found_mut(scope);
+            found.apps.retain(|app| app.key != key);
+            if key == addons_key(scope) {
+                found.addons.clear();
+            }
+        }
+    }
+
+    /// The whole of an update the user or the plugin started: the queue, a new check, and what to tell the user.
+    async fn update_and_check(&self, keys: &[String], accepted: bool, auto: bool) {
+        if !self.run_queue(keys, accepted, auto).await {
+            return;
+        }
+        self.change_job(|job| job.kind = Kind::Check);
+        self.check_all().await;
+        let results = self.results.borrow();
+        let names = |wanted: &dyn Fn(&&Done) -> bool| -> Vec<&str> {
+            results
+                .iter()
+                .filter(wanted)
+                .map(|done| done.name.as_str())
+                .collect()
+        };
+        let notice = json!({"kind": "finished", "auto": auto, "done": names(&|d| d.ok),
+            "failed": names(&|d| !d.ok), "restart": names(&|d| d.restart)});
+        info!("updated {}, failed {}", notice["done"], notice["failed"]);
+        drop(results);
+        if !auto || self.settings.borrow().notify {
+            self.tell(notice);
+        }
+    }
+
+    fn tell(&self, notice: Value) {
+        let mut notices = self.notices.borrow_mut();
+        notices.retain(|old| old["kind"] != notice["kind"]);
+        notices.push(notice);
+        emit("notice", vec![]);
+    }
+
+    // ---- in the background ----
+
+    pub async fn background(&self) {
+        tokio::time::sleep(FIRST).await;
+        loop {
+            // a panic must not end the checks for good
+            if let Err(e) = dk::caught_async(self.tick()).await {
+                warn!("background: {e}");
+            }
+            tokio::time::sleep(TICK).await;
+        }
+    }
+
+    /// `interval` hours have passed since `at`; also when the clock was set back.
+    fn passed(&self, at: i64, seconds: i64) -> bool {
+        let age = self.console.now() - at;
+        age >= seconds || age < -HOUR
+    }
+
+    /// Whether an automatic update would take this app: never one that asks for something new.
+    fn automatic(&self, app: &crate::state::App) -> bool {
+        app.permissions.is_empty() && !self.is_tried(&app.identity())
+    }
+
+    fn automatic_queue(&self) -> Vec<String> {
+        let mut queue = self.queue(|app| self.automatic(app));
+        queue.retain(|key| {
+            parse_key(key).is_some() || !self.identities(key).iter().all(|i| self.is_tried(i))
+        });
+        queue
+    }
+
+    /// Not every automatic update waits for its app to be closed.
+    async fn any_ready(&self) -> bool {
+        for key in self.automatic_queue() {
+            if !self.must_wait(&key).await {
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn tick(&self) -> Result<(), Error> {
+        let (interval, auto) = {
+            let settings = self.settings.borrow();
+            (settings.interval, settings.auto && settings.interval > 0)
+        };
+        let due = {
+            let checked = self.checked.borrow();
+            interval > 0
+                && self.passed(checked.answered_at, interval * HOUR)
+                && self.passed(checked.tried_at, HOUR)
+        };
+        let waiting = auto && !self.automatic_queue().is_empty();
+        if !(due || waiting)
+            || self.job.borrow().is_some()
+            || !self.console.online()
+            || self.console.game().await
+            || !due && !self.any_ready().await
+        {
+            return Ok(());
+        }
+        let Ok(_running) = self.begin(Kind::Check, true) else {
+            return Ok(());
+        };
+        if due {
+            self.check_all().await;
+            self.tried.borrow_mut().clear();
+            self.announce(auto);
+        }
+        if !auto || !self.checked.borrow().error.is_empty() {
+            return Ok(());
+        }
+        let queue = self.automatic_queue();
+        if !queue.is_empty() {
+            self.change_job(|job| job.kind = Kind::Update);
+            self.update_and_check(&queue, false, true).await;
+        }
+        Ok(())
+    }
+
+    /// Tells the user once about each update; with automatic updates only about those that wait for them.
+    fn announce(&self, auto: bool) {
+        let settings = self.settings.borrow();
+        let (names, addons, news) = {
+            let checked = self.checked.borrow();
+            let wanted = |app: &crate::state::App| {
+                let mine = !settings.skipped.contains_key(&app.key) && !app.held;
+                mine && (!auto || !app.permissions.is_empty() || !app.replaced.is_empty())
+            };
+            let mut news = checked.news(wanted);
+            if auto {
+                news.retain(|identity| identity.contains(":app/"));
+            }
+            if !settings.notify || news.is_subset(&checked.notified) {
+                return;
+            }
+            let apps = checked.apps().filter(|(_, app)| wanted(app));
+            let name = |(scope, app): (Scope, &crate::state::App)| {
+                name_in(&app.name, scope, twice(&checked, &app.id))
+            };
+            let names: Vec<String> = apps.map(name).collect();
+            let addons = news.iter().filter(|i| i.contains(":runtime/")).count();
+            (names, addons, news)
+        };
+        self.tell(json!({"kind": "available", "apps": names, "addons": addons, "news": news}));
+    }
+
+    // ---- unused add-ons ----
+
+    async fn look_for_unused(&self) -> Result<(), Error> {
+        if self.lacks_flatpak() {
+            return Err(Error::new(NO_FLATPAK, "flatpak is not installed"));
+        }
+        let mut unused = vec![];
+        for scope in Scope::ALL
+            .into_iter()
+            .filter(|scope| self.console.exists(*scope))
+        {
+            let outcome = self.console.remove_unused(scope, &mut Look).await?;
+            if !outcome.understood {
+                return Err(Error::other(outcome.errors));
+            }
+            let installed = self.console.list(scope).await?;
+            unused.extend(outcome.plan.steps.iter().map(|step| {
+                let known = installed_for(&installed, step);
+                Unused {
+                    scope,
+                    id: step.id.clone(),
+                    branch: step.branch.clone(),
+                    name: known.map_or_else(|| step.id.clone(), |i| i.name.clone()),
+                    size: known.map_or(0, |i| i.size),
+                }
+            }));
+        }
+        *self.unused.borrow_mut() = Some(unused);
+        Ok(())
+    }
+
+    /// Removes the listed add-ons, only while Flatpak's own list is still the same.
+    async fn remove_listed(&self) -> Result<(usize, u64), Error> {
+        let listed = self.unused.borrow().clone().unwrap_or_default();
+        let (mut count, mut size) = (0, 0);
+        for scope in Scope::ALL {
+            let mine: Vec<&Unused> = listed.iter().filter(|u| u.scope == scope).collect();
+            if mine.is_empty() {
+                continue;
+            }
+            let wanted = mine
+                .iter()
+                .map(|u| (u.id.clone(), u.branch.clone()))
+                .collect();
+            let mut exactly = Exactly {
+                wanted,
+                differs: false,
+            };
+            let outcome = self.console.remove_unused(scope, &mut exactly).await?;
+            let after = self.console.list(scope).await?;
+            let gone = |u: &&&Unused| !after.iter().any(|i| i.id == u.id && i.branch == u.branch);
+            for unused in mine.iter().filter(gone) {
+                count += 1;
+                size += unused.size;
+            }
+            if exactly.differs || !outcome.understood {
+                return Err(Error::refusal("The list has changed. Look at it again."));
+            }
+            if !mine.iter().all(|u| gone(&u)) {
+                return Err(Error::refusal(format!(
+                    "Not everything was removed. {}",
+                    explain(&outcome.errors)
+                )));
+            }
+        }
+        Ok((count, size))
+    }
+
+    // ---- the panel's calls ----
+
+    pub async fn get_state(self: Rc<Self>, (): ()) -> Result<Value, Error> {
+        self.answer()
+    }
+
+    /// `soft`: the panel was opened; checks only when the last check is not fresh.
+    pub async fn check(self: Rc<Self>, (soft,): (bool,)) -> Result<Value, Error> {
+        let running = self.job.borrow().as_ref().map(|job| job.kind);
+        let old = !self.fresh.get() || self.passed(self.checked.borrow().tried_at, FRESH);
+        if soft && (running.is_some() || !old) {
+            return self.answer();
+        }
+        if running == Some(Kind::Check) {
+            return self.answer();
+        }
+        self.clone().spawn(Kind::Check, move |me| async move {
+            if !soft {
+                me.results.borrow_mut().clear();
+            }
+            me.check_all().await;
+            if !soft {
+                me.tried.borrow_mut().clear();
+            }
+            // on the screen, so no notification follows
+            let news = me.checked.borrow().news(|_| true);
+            me.checked.borrow_mut().notified = news;
+            me.save_check();
+        })
+    }
+
+    /// Runs `work` as the one operation, after the answer to the panel.
+    fn spawn<F: Future<Output = ()>>(
+        self: Rc<Self>,
+        kind: Kind,
+        work: impl FnOnce(Rc<Self>) -> F + 'static,
+    ) -> Result<Value, Error> {
+        std::mem::forget(self.begin(kind, false)?); // the task below gives the place back
+        let answer = self.answer();
+        tokio::task::spawn_local(async move {
+            let _running = Running(&self);
+            work(self.clone()).await;
+        });
+        answer
+    }
+
+    /// `keys`: entries of the list. `accepted`: the user saw the new permissions and wants them.
+    pub async fn update(
+        self: Rc<Self>,
+        (keys, accepted): (Vec<String>, bool),
+    ) -> Result<Value, Error> {
+        if keys.is_empty() || keys.iter().any(|key| self.name_of(key).is_none()) {
+            return Err(Error::refusal(GONE));
+        }
+        self.clone().spawn(Kind::Update, move |me| async move {
+            me.update_and_check(&keys, accepted, false).await;
+        })
+    }
+
+    /// Ends the queue after the item that runs now.
+    pub async fn stop_queue(self: Rc<Self>, (): ()) -> Result<Value, Error> {
+        self.change_job(|job| job.stopping = true);
+        self.answer()
+    }
+
+    pub async fn set_option(
+        self: Rc<Self>,
+        (name, value): (String, Value),
+    ) -> Result<Value, Error> {
+        self.apply(|settings| settings.set(&name, &value))
+    }
+
+    pub async fn set_skipped(self: Rc<Self>, (key, on): (String, bool)) -> Result<Value, Error> {
+        let name = {
+            let checked = self.checked.borrow();
+            let mut known = Scope::ALL
+                .into_iter()
+                .flat_map(|scope| &checked.found(scope).installed);
+            known.find(|app| app.key == key).map(|app| app.name.clone())
+        };
+        self.apply(|settings| {
+            if on {
+                let name =
+                    name.ok_or_else(|| Error::refusal("This app is not installed any more."))?;
+                settings.skipped.insert(key, name);
+            } else {
+                settings.skipped.remove(&key);
+            }
+            Ok(())
+        })
+    }
+
+    pub async fn find_unused(self: Rc<Self>, (): ()) -> Result<Value, Error> {
+        {
+            let _running = self.begin(Kind::Unused, false)?;
+            self.look_for_unused().await.map_err(told)?;
+        }
+        self.answer()
+    }
+
+    /// `keys`: what the user saw, as `scope:id/branch`.
+    pub async fn remove_unused(self: Rc<Self>, (keys,): (Vec<String>,)) -> Result<Value, Error> {
+        let listed: Vec<String> = {
+            let unused = self.unused.borrow();
+            let unused = unused.iter().flatten();
+            unused
+                .map(|u| format!("{}:{}/{}", u.scope.as_str(), u.id, u.branch))
+                .collect()
+        };
+        if keys.is_empty() || listed != keys {
+            return Err(Error::refusal("The list has changed. Look at it again."));
+        }
+        let removed = {
+            let _running = self.begin(Kind::Remove, false)?;
+            let removed = self.remove_listed().await.map_err(told);
+            self.look_for_unused().await.map_err(told)?;
+            removed?
+        };
+        info!("removed {} unused add-ons", removed.0);
+        let mut answer = self.answer()?;
+        answer["removed"] = json!(removed.0);
+        answer["freed"] = json!(removed.1);
+        Ok(answer)
+    }
+
+    /// What the user has not been told yet. Only now it counts as told: the panel's side may load long after the backend.
+    pub async fn take_notices(self: Rc<Self>, (): ()) -> Result<Value, Error> {
+        let notices = self.notices.take();
+        for notice in &notices {
+            if let Some(news) = notice["news"].as_array() {
+                let news = news
+                    .iter()
+                    .filter_map(|i| i.as_str().map(str::to_owned))
+                    .collect();
+                self.checked.borrow_mut().notified = news;
+                self.save_check();
+            }
+        }
+        Ok(ok(Some(json!(notices))))
+    }
+
+    fn updates(&self) -> Result<&Updates, Error> {
+        self.updates.as_ref().ok_or_else(|| Error::refusal(NO_HOME))
+    }
+
+    pub async fn updates_check(self: Rc<Self>, (channel,): (Channel,)) -> Result<Value, Error> {
+        Ok(self.updates()?.check_in(channel, true).await)
+    }
+
+    pub async fn updates_download(
+        self: Rc<Self>,
+        (version, channel): (String, Channel),
+    ) -> Result<Value, Error> {
+        Ok(self.updates()?.download_from(channel, &version).await)
+    }
+}
+
+fn addons_key(scope: Scope) -> String {
+    app_key(scope, "addons")
+}
+
+/// The same app in both installations is two entries that need telling apart.
+fn twice(checked: &Checked, id: &str) -> bool {
+    let in_scope = |scope: &Scope| checked.found(*scope).installed.iter().any(|i| i.id == id);
+    Scope::ALL.iter().all(in_scope)
+}
+
+fn name_in(name: &str, scope: Scope, twice: bool) -> String {
+    match twice {
+        true => format!("{name} ({})", scope.as_str()),
+        false => name.to_owned(),
+    }
+}
+
+/// The id in `app/<id>/<arch>/<branch>`.
+fn id_of(full_ref: &str) -> &str {
+    full_ref.split('/').nth(1).unwrap_or_default()
+}
+
+/// For the log: Flatpak's messages can be long.
+fn first_line(e: &Error) -> String {
+    let message = e.message();
+    let mut lines = message
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let telling = lines
+        .clone()
+        .find(|line| line.to_lowercase().contains("error:"));
+    crate::parse::clean(telling.or(lines.next()).unwrap_or("no reason given"))
+}
+
+/// An error of Flatpak in words for the user.
+fn told(e: Error) -> Error {
+    match e.name() {
+        _ if e.is_refusal() => e,
+        NO_FLATPAK => Error::refusal(MISSING),
+        _ => {
+            warn!("{}", first_line(&e));
+            Error::refusal(explain(e.message()))
+        }
+    }
+}
+
+/// The plugin's own updater; without a home folder there is nowhere to save a download.
+fn updater(home: &Path, version: &str) -> Option<Updates> {
+    if !home.is_absolute() {
+        return None;
+    }
+    let mut config = Config::new(REPOSITORY, FOLDER, "Decky Flatpaks", version, home);
+    config.package_name = Some("deckyflatpaks".into());
+    config.flags = Some(vec!["root".into()]);
+    Some(Updates::new(config))
+}
+
+#[cfg(test)]
+#[path = "service_tests.rs"]
+mod tests;

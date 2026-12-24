@@ -1,0 +1,1086 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
+
+//! The service on a console that keeps its apps in memory.
+
+use dk::fs::fault;
+
+use super::*;
+use crate::parse::{Offer, Step};
+
+const ARCH: &str = std::env::consts::ARCH;
+
+/// What a fake update of one ref does.
+#[derive(Clone, Default)]
+struct Ref {
+    installed: Installed,
+    /// The build and version offered.
+    offer: Option<(String, String)>,
+    permissions: Vec<String>,
+    replaced: String,
+    /// Why its update fails.
+    fails: String,
+    /// Its source is silent.
+    silent: bool,
+    masked: bool,
+    /// Flatpak refuses to plan it.
+    broken: bool,
+    unused: bool,
+}
+
+#[derive(Default)]
+struct Fake {
+    refs: RefCell<Vec<(Scope, Ref)>>,
+    now: Cell<i64>,
+    /// Counts down on each look; a game runs once it is at 0.
+    game_in: Cell<Option<u32>>,
+    offline: Cell<bool>,
+    /// No program and no installations.
+    missing: Cell<bool>,
+    running: RefCell<BTreeSet<String>>,
+    /// The refs of each real update, in order.
+    updated: RefCell<Vec<String>>,
+    looks: Cell<u32>,
+    dead: RefCell<Option<Error>>,
+}
+
+impl Fake {
+    fn with<T>(&self, id: &str, f: impl Fn(&mut Ref) -> T) -> T {
+        let mut refs = self.refs.borrow_mut();
+        f(&mut refs
+            .iter_mut()
+            .find(|(_, r)| r.installed.id == id)
+            .unwrap()
+            .1)
+    }
+    fn commit(&self, id: &str) -> String {
+        self.with(id, |r| r.installed.commit.clone())
+    }
+}
+
+impl Console for Rc<Fake> {
+    fn now(&self) -> i64 {
+        self.now.get()
+    }
+    async fn game(&self) -> bool {
+        match self.game_in.get() {
+            Some(0) => true,
+            Some(n) => {
+                self.game_in.set(Some(n - 1));
+                false
+            }
+            None => false,
+        }
+    }
+    fn online(&self) -> bool {
+        !self.offline.get()
+    }
+    fn exists(&self, scope: Scope) -> bool {
+        !self.missing.get()
+            && (scope == Scope::User || self.refs.borrow().iter().any(|(s, _)| *s == scope))
+    }
+    fn has_flatpak(&self) -> bool {
+        !self.missing.get()
+    }
+    async fn list(&self, scope: Scope) -> Result<Vec<Installed>, Error> {
+        if let Some(e) = &*self.dead.borrow() {
+            return Err(e.clone());
+        }
+        let refs = self.refs.borrow();
+        let mine = refs.iter().filter(|(s, _)| *s == scope);
+        Ok(mine.map(|(_, r)| r.installed.clone()).collect())
+    }
+    async fn offers(&self, scope: Scope, remote: &str) -> Result<Vec<Offer>, Error> {
+        let refs = self.refs.borrow();
+        let mine = refs
+            .iter()
+            .filter(|(s, r)| *s == scope && r.installed.origin == remote);
+        Ok(mine
+            .filter_map(|(_, r)| {
+                let (commit, version) = r.offer.clone()?;
+                Some(Offer {
+                    full_ref: r.installed.full_ref(),
+                    version,
+                    commit,
+                })
+            })
+            .collect())
+    }
+    async fn has_masks(&self, scope: Scope) -> Result<bool, Error> {
+        Ok(self
+            .refs
+            .borrow()
+            .iter()
+            .any(|(s, r)| *s == scope && r.masked))
+    }
+    async fn running(&self) -> Result<BTreeSet<String>, Error> {
+        Ok(self.running.borrow().clone())
+    }
+    async fn update(
+        &self,
+        scope: Scope,
+        refs: &[String],
+        watcher: &mut dyn Watcher,
+    ) -> Result<Outcome, Error> {
+        self.looks.set(self.looks.get() + 1);
+        let mut outcome = Outcome::default();
+        let mut mine = vec![];
+        for (at, (s, r)) in self.refs.borrow().iter().enumerate() {
+            let full_ref = r.installed.full_ref();
+            if *s != scope || !(refs.is_empty() || refs.contains(&full_ref)) {
+                continue;
+            }
+            if r.broken {
+                outcome.errors = format!(
+                    "error: The application {full_ref} requires a runtime which was not found"
+                );
+                return Ok(outcome);
+            }
+            if r.silent {
+                outcome.errors += &format!(
+                    "Warning: Treating remote fetch error as non-fatal since {full_ref} is already installed: x\n"
+                );
+                continue;
+            }
+            if r.offer.is_none() || r.masked {
+                continue;
+            }
+            mine.push(at);
+            let id = r.installed.id.clone();
+            outcome.plan.steps.push(Step {
+                op: Op::Update,
+                id: id.clone(),
+                arch: None,
+                branch: r.installed.branch.clone(),
+                size: 1_000_000,
+            });
+            if !r.permissions.is_empty() {
+                outcome
+                    .plan
+                    .permissions
+                    .insert(id.clone(), r.permissions.clone());
+            }
+            if !r.replaced.is_empty() {
+                outcome.plan.replaced.insert(id, r.replaced.clone());
+            }
+        }
+        outcome.understood = true;
+        if mine.is_empty() || !watcher.agree(&outcome.plan) {
+            return Ok(outcome);
+        }
+        outcome.finished = true;
+        for (step, at) in mine.iter().enumerate() {
+            watcher.progress(Progress {
+                step: step + 1,
+                of: mine.len(),
+                percent: 50,
+            });
+            tokio::task::yield_now().await;
+            let r = &mut self.refs.borrow_mut()[*at].1;
+            self.updated.borrow_mut().push(r.installed.id.clone());
+            if r.fails.is_empty() {
+                (r.installed.commit, r.installed.version) = r.offer.take().unwrap();
+            } else {
+                outcome.finished = false;
+                outcome.errors += &format!("Error: {}\n", r.fails);
+            }
+        }
+        Ok(outcome)
+    }
+    async fn remove_unused(
+        &self,
+        scope: Scope,
+        watcher: &mut dyn Watcher,
+    ) -> Result<Outcome, Error> {
+        let mut outcome = Outcome {
+            understood: true,
+            ..Outcome::default()
+        };
+        let is_unused = |(s, r): &(Scope, Ref)| *s == scope && r.unused;
+        for (_, r) in self.refs.borrow().iter().filter(|r| is_unused(r)) {
+            outcome.plan.steps.push(Step {
+                op: Op::Remove,
+                id: r.installed.id.clone(),
+                arch: None,
+                branch: r.installed.branch.clone(),
+                size: 0,
+            });
+        }
+        if !outcome.plan.steps.is_empty() && watcher.agree(&outcome.plan) {
+            self.refs.borrow_mut().retain(|r| !is_unused(r));
+            outcome.finished = true;
+        }
+        Ok(outcome)
+    }
+}
+
+fn a_ref(app: bool, id: &str, offered: bool) -> Ref {
+    Ref {
+        installed: Installed {
+            app,
+            id: id.into(),
+            arch: ARCH.into(),
+            branch: "stable".into(),
+            name: id.rsplit('.').next().unwrap().into(),
+            version: "1".into(),
+            commit: "old".into(),
+            origin: "lab".into(),
+            size: 7,
+        },
+        offer: offered.then(|| ("new".into(), "2".into())),
+        ..Ref::default()
+    }
+}
+
+struct Test {
+    fake: Rc<Fake>,
+    service: Rc<Service<Rc<Fake>>>,
+    folder: PathBuf,
+}
+
+impl Test {
+    /// The system has One, Two and the add-on Mesa, all with an update; the user has Mine without one.
+    fn new(name: &str) -> Self {
+        let folder =
+            std::env::temp_dir().join(format!("flatpaks-service-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let fake = Rc::new(Fake::default());
+        fake.now.set(1_800_000_000);
+        *fake.refs.borrow_mut() = vec![
+            (Scope::System, a_ref(true, "io.x.One", true)),
+            (Scope::System, a_ref(true, "io.x.Two", true)),
+            (Scope::System, a_ref(false, "io.x.Mesa", true)),
+            (Scope::User, a_ref(true, "io.x.Mine", false)),
+        ];
+        let service = Self::service(&fake, &folder);
+        Self {
+            fake,
+            service,
+            folder,
+        }
+    }
+    fn service(fake: &Rc<Fake>, folder: &Path) -> Rc<Service<Rc<Fake>>> {
+        let service = Service::new(fake.clone(), folder, folder, "1.0.0".into(), folder);
+        service.start();
+        Rc::new(service)
+    }
+    fn restart(&mut self) {
+        self.service = Self::service(&self.fake, &self.folder);
+    }
+    fn run<F: Future>(&self, f: F) -> F::Output {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        tokio::task::LocalSet::new().block_on(&runtime, f)
+    }
+    /// Until the operation the call started is over.
+    async fn idle(&self) {
+        while self.service.job.borrow().is_some() {
+            tokio::task::yield_now().await;
+        }
+    }
+    fn check(&self) {
+        self.run(async {
+            self.service.clone().check((false,)).await.unwrap();
+            self.idle().await;
+        });
+    }
+    fn update(&self, keys: &[&str], accepted: bool) -> Result<Value, Error> {
+        let keys = keys.iter().map(|key| (*key).to_owned()).collect();
+        self.run(async {
+            let answer = self.service.clone().update((keys, accepted)).await;
+            self.idle().await;
+            answer
+        })
+    }
+    fn tick(&self) {
+        self.run(self.service.tick()).unwrap();
+    }
+    fn notices(&self) -> Vec<Value> {
+        let answer = self.run(self.service.clone().take_notices(())).unwrap();
+        answer["state"].as_array().unwrap().clone()
+    }
+    fn state(&self) -> Value {
+        self.service.public()
+    }
+    fn names(&self, list: &str) -> Vec<String> {
+        let state = self.state();
+        let list = state[list].as_array().unwrap().iter();
+        list.map(|a| a["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+    fn option(&self, name: &str, value: Value) {
+        self.run(self.service.clone().set_option((name.into(), value)))
+            .unwrap();
+    }
+    fn later(&self, hours: i64) {
+        self.fake.now.set(self.fake.now.get() + hours * HOUR);
+    }
+}
+
+impl Drop for Test {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.folder);
+    }
+}
+
+fn key(id: &str) -> String {
+    format!("system:app/{id}/{ARCH}/stable")
+}
+
+const ADDONS: &str = "system:addons";
+
+#[test]
+fn a_check_lists_apps_before_addons_and_survives_a_restart() {
+    let mut t = Test::new("check");
+    t.check();
+    assert_eq!(t.names("apps"), ["One", "Two"]);
+    assert_eq!(t.state()["addons"][0]["items"][0]["name"], "Mesa");
+    assert_eq!(t.state()["checked_at"], 1_800_000_000);
+    assert_eq!(t.state()["error"], "");
+    t.restart();
+    assert_eq!(t.names("apps"), ["One", "Two"]);
+}
+
+#[test]
+fn a_damaged_last_check_is_an_empty_list() {
+    let mut t = Test::new("damaged");
+    t.check();
+    for text in ["{", "{\"system\": 3}"] {
+        let _ = std::fs::remove_file(t.folder.join("last-check.json.last-good"));
+        std::fs::write(t.folder.join("last-check.json"), text).unwrap();
+        t.restart();
+        assert!(t.names("apps").is_empty());
+    }
+}
+
+#[test]
+fn no_answer_is_never_up_to_date() {
+    let t = Test::new("silent");
+    t.check();
+    t.later(1);
+    for id in ["io.x.One", "io.x.Two", "io.x.Mesa", "io.x.Mine"] {
+        t.fake.with(id, |r| r.silent = true);
+    }
+    t.check();
+    let state = t.state();
+    assert!(
+        state["error"]
+            .as_str()
+            .unwrap()
+            .contains("No answer from lab")
+    );
+    assert_eq!(state["checked_at"], 1_800_000_000);
+    assert_eq!(t.names("apps"), ["One", "Two"]);
+}
+
+#[test]
+fn one_silent_source_does_not_hide_the_others() {
+    let t = Test::new("partly");
+    t.check();
+    t.later(1);
+    t.fake.with("io.x.One", |r| {
+        r.silent = true;
+        r.installed.origin = "bad".into();
+    });
+    t.check();
+    let state = t.state();
+    assert_eq!(
+        state["problems"],
+        json!(["No answer from bad, so 1 item was not checked."])
+    );
+    assert_eq!(
+        (state["error"].as_str(), state["checked_at"].as_i64()),
+        (Some(""), Some(1_800_000_000))
+    );
+    let mut names = t.names("apps");
+    names.sort();
+    assert_eq!(names, ["One", "Two"]);
+}
+
+#[test]
+fn an_app_flatpak_cannot_plan_does_not_hide_the_others() {
+    let t = Test::new("broken");
+    t.fake.with("io.x.One", |r| r.broken = true);
+    let locale = a_ref(false, "io.x.One.Locale", true);
+    t.fake.refs.borrow_mut().push((Scope::System, locale));
+    t.check();
+    assert_eq!(t.names("apps"), ["Two"]);
+    let problem = t.state()["problems"][0].as_str().unwrap().to_owned();
+    assert!(
+        problem.starts_with("One could not be checked.") && problem.contains("requires a runtime")
+    );
+    assert_eq!(t.state()["addons"][0]["items"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn without_flatpak_the_panel_says_so() {
+    let t = Test::new("none");
+    *t.fake.dead.borrow_mut() = Some(Error::new(NO_FLATPAK, "x"));
+    t.check();
+    assert_eq!(t.state()["error"], MISSING);
+    // nor any installation
+    *t.fake.dead.borrow_mut() = None;
+    t.fake.missing.set(true);
+    t.later(1);
+    t.check();
+    assert_eq!(
+        (&t.state()["error"], &t.state()["checked_at"]),
+        (&json!(MISSING), &json!(0))
+    );
+    let e = t.run(t.service.clone().find_unused(())).unwrap_err();
+    assert_eq!(e.message(), MISSING);
+}
+
+#[test]
+fn an_empty_installation_is_no_answer() {
+    let t = Test::new("empty");
+    t.option("auto", json!(true));
+    t.fake.refs.borrow_mut().pop(); // the user's only app
+    t.check();
+    t.later(24);
+    for id in ["io.x.One", "io.x.Two", "io.x.Mesa"] {
+        t.fake.with(id, |r| r.silent = true);
+    }
+    t.tick();
+    assert!(t.state()["error"].as_str().unwrap().contains("No answer"));
+    assert!(t.notices().is_empty());
+    for id in ["io.x.One", "io.x.Two", "io.x.Mesa"] {
+        t.fake.with(id, |r| r.silent = false);
+    }
+    t.later(1);
+    t.tick();
+    assert_eq!(t.fake.updated.borrow().len(), 3);
+}
+
+#[test]
+fn what_had_no_answer_is_not_updated() {
+    let t = Test::new("half");
+    let other = a_ref(false, "io.x.Other", true);
+    t.fake.refs.borrow_mut().push((Scope::System, other));
+    t.check();
+    t.fake.with("io.x.Other", |r| r.silent = true);
+    t.update(&[ADDONS], false).unwrap();
+    let state = t.state();
+    let result = &state["results"][0];
+    assert_eq!(result["ok"], false);
+    assert!(
+        result["error"]
+            .as_str()
+            .unwrap()
+            .starts_with("Not in place: Other.")
+    );
+    let items = state["addons"][0]["items"].as_array().unwrap();
+    assert_eq!((items.len(), &items[0]["name"]), (1, &json!("Other")));
+}
+
+#[test]
+fn a_stopped_queue_stays_stopped_until_the_next_check() {
+    let t = Test::new("stopped");
+    t.check();
+    t.option("auto", json!(true));
+    t.run(async {
+        let me = &t.service;
+        let keys = vec![key("io.x.One"), key("io.x.Two"), ADDONS.into()];
+        me.clone().update((keys, false)).await.unwrap();
+        while me.job.borrow().as_ref().is_none_or(|j| j.percent.is_none()) {
+            tokio::task::yield_now().await;
+        }
+        me.clone().stop_queue(()).await.unwrap();
+        t.idle().await;
+    });
+    t.tick();
+    // opening the panel later does not start it either
+    t.later(1);
+    t.run(async {
+        t.service.clone().check((true,)).await.unwrap();
+        t.idle().await;
+    });
+    t.tick();
+    assert_eq!(*t.fake.updated.borrow(), ["io.x.One"]);
+    t.later(24);
+    t.tick();
+    assert_eq!(t.fake.updated.borrow().len(), 3);
+}
+
+#[test]
+fn a_running_automatic_update_follows_the_settings() {
+    for (name, off) in [("skip-now", false), ("off-now", true)] {
+        let t = Test::new(name);
+        t.option("auto", json!(true));
+        t.run(async {
+            let me = &t.service;
+            let change = async {
+                while me.job.borrow().as_ref().is_none_or(|j| j.percent.is_none()) {
+                    tokio::task::yield_now().await;
+                }
+                if off {
+                    me.clone()
+                        .set_option(("auto".into(), json!(false)))
+                        .await
+                        .unwrap();
+                } else {
+                    me.clone()
+                        .set_skipped((key("io.x.Two"), true))
+                        .await
+                        .unwrap();
+                }
+            };
+            let (tick, ()) = tokio::join!(me.tick(), change);
+            tick.unwrap();
+        });
+        let expected: &[&str] = if off {
+            &["io.x.One"]
+        } else {
+            &["io.x.One", "io.x.Mesa"]
+        };
+        assert_eq!(*t.fake.updated.borrow(), expected);
+    }
+}
+
+#[test]
+fn waiting_for_a_running_app_leaves_the_last_results() {
+    let t = Test::new("waits");
+    t.option("auto", json!(true));
+    t.fake.with("io.x.One", |r| r.fails = "odd".into());
+    t.fake.running.borrow_mut().insert("io.x.Two".into());
+    t.tick();
+    let results = t.state()["results"].clone();
+    assert_eq!(results.as_array().unwrap().len(), 2);
+    let saved = t.folder.join("last-check.json");
+    std::fs::remove_file(&saved).unwrap();
+    t.notices();
+    t.tick();
+    assert_eq!(t.state()["results"], results);
+    assert!(!saved.exists() && t.notices().is_empty());
+    // it is closed, but the network is gone
+    t.fake.running.borrow_mut().clear();
+    t.fake.offline.set(true);
+    t.tick();
+    assert_eq!(t.state()["results"], results);
+}
+
+#[test]
+fn the_first_look_after_a_start_checks_again() {
+    let mut t = Test::new("cut");
+    t.check();
+    t.restart();
+    let looks = t.fake.looks.get();
+    let open = |t: &Test| {
+        t.run(async {
+            t.service.clone().check((true,)).await.unwrap();
+            t.idle().await;
+        });
+        t.fake.looks.get()
+    };
+    let first = open(&t);
+    assert!(first > looks);
+    assert_eq!(open(&t), first);
+}
+
+#[test]
+fn addons_of_both_installations_have_their_own_names() {
+    let t = Test::new("both");
+    let mine = a_ref(false, "io.x.Codecs", true);
+    t.fake.refs.borrow_mut().push((Scope::User, mine));
+    t.check();
+    t.update(&[ADDONS, "user:addons"], false).unwrap();
+    assert_eq!(t.names("results"), ["Add-ons (system)", "Add-ons (user)"]);
+}
+
+#[test]
+fn updates_go_one_by_one_and_a_failure_stops_nothing() {
+    let t = Test::new("update");
+    t.check();
+    t.fake.with("io.x.One", |r| {
+        r.fails = "Not enough disk space to complete this operation".into()
+    });
+    t.fake.running.borrow_mut().insert("io.x.Two".into());
+    t.update(&[&key("io.x.One"), &key("io.x.Two"), ADDONS], false)
+        .unwrap();
+    assert_eq!(
+        *t.fake.updated.borrow(),
+        ["io.x.One", "io.x.Two", "io.x.Mesa"]
+    );
+    let state = t.state();
+    let results = state["results"].as_array().unwrap();
+    let ok: Vec<_> = results.iter().map(|r| r["ok"].as_bool().unwrap()).collect();
+    assert_eq!(ok, [false, true, true]);
+    assert!(results[0]["error"].as_str().unwrap().contains("free space"));
+    assert_eq!(
+        (&results[0]["restart"], &results[1]["restart"]),
+        (&json!(false), &json!(true))
+    );
+    // the truth is read again
+    assert_eq!(t.names("apps"), ["One"]);
+    assert_eq!(state["job"], Value::Null);
+    assert_eq!(
+        t.notices(),
+        [
+            json!({"kind": "finished", "auto": false, "done": ["Two", "Add-ons"], "failed": ["One"], "restart": ["Two"]})
+        ]
+    );
+    assert!(t.notices().is_empty());
+}
+
+#[test]
+fn an_update_flatpak_only_claims_is_a_failure() {
+    let step = |op, id: &str| Step {
+        op,
+        id: id.into(),
+        arch: None,
+        branch: "stable".into(),
+        size: 0,
+    };
+    let plan = Plan {
+        steps: vec![
+            step(Op::Update, "io.x.One"),
+            step(Op::Update, "io.x.One.Locale"),
+            step(Op::Install, "io.x.New"),
+            step(Op::Remove, "io.x.Old"),
+        ],
+        ..Plan::default()
+    };
+    let list = |one: &str| {
+        let mut one_app = a_ref(true, "io.x.One", false).installed;
+        one_app.commit = one.into();
+        vec![one_app, a_ref(false, "io.x.One.Locale", false).installed]
+    };
+    let mut after = list("old");
+    assert_eq!(
+        unfinished(&plan, &list("old"), &after, true),
+        ["io.x.One", "io.x.New"]
+    );
+    after = list("new");
+    after.push(a_ref(false, "io.x.New", false).installed);
+    assert!(unfinished(&plan, &list("old"), &after, true).is_empty());
+    // another language of the same build counts only when Flatpak ended well
+    assert_eq!(
+        unfinished(&plan, &list("old"), &after, false),
+        ["io.x.One.Locale"]
+    );
+}
+
+#[test]
+fn new_permissions_need_the_users_yes_and_no_more_than_they_saw() {
+    let t = Test::new("permissions");
+    t.fake
+        .with("io.x.One", |r| r.permissions = vec!["network".into()]);
+    t.check();
+    assert_eq!(t.state()["apps"][0]["permissions"], json!(["network"]));
+    t.update(&[&key("io.x.One")], false).unwrap();
+    assert_eq!(t.fake.commit("io.x.One"), "old");
+    t.fake
+        .with("io.x.One", |r| r.permissions.push("home".into()));
+    t.service.checked.borrow_mut().system.apps[0].permissions = vec!["network".into()];
+    t.update(&[&key("io.x.One")], true).unwrap();
+    assert_eq!(t.fake.commit("io.x.One"), "old");
+    assert!(
+        t.state()["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("more permissions")
+    );
+    // the check after it shows both now
+    t.update(&[&key("io.x.One")], true).unwrap();
+    assert_eq!(t.fake.commit("io.x.One"), "new");
+}
+
+#[test]
+fn a_replaced_or_held_app_is_left_alone() {
+    let t = Test::new("replaced");
+    t.fake.with("io.x.One", |r| r.replaced = "io.x.Next".into());
+    t.fake.with("io.x.Two", |r| r.masked = true);
+    t.check();
+    let state = t.state();
+    assert_eq!(
+        (
+            state["apps"][0]["replaced"].as_str(),
+            state["apps"][1]["held"].as_bool()
+        ),
+        (Some("io.x.Next"), Some(true))
+    );
+    assert_eq!(t.service.queue(|_| true), [ADDONS]);
+    t.update(&[&key("io.x.One")], true).unwrap();
+    assert_eq!(t.fake.commit("io.x.One"), "old");
+}
+
+#[test]
+fn only_entries_of_the_list_are_updated() {
+    let t = Test::new("unknown");
+    t.check();
+    for bad in [
+        "system:app/io.x.Mine/a/stable",
+        "user:addons",
+        "--force",
+        "",
+    ] {
+        assert_eq!(t.update(&[bad], true).unwrap_err().message(), GONE);
+    }
+    assert!(t.update(&[], true).is_err());
+    assert!(t.fake.updated.borrow().is_empty());
+    // gone since the check
+    t.fake.refs.borrow_mut().remove(0);
+    t.update(&[&key("io.x.One")], true).unwrap();
+    assert!(
+        t.state()["results"][0]["error"]
+            .as_str()
+            .unwrap()
+            .contains("not installed any more")
+    );
+}
+
+#[test]
+fn one_operation_at_a_time_and_a_queue_stops_after_its_item() {
+    let t = Test::new("busy");
+    t.check();
+    t.run(async {
+        let me = &t.service;
+        me.clone()
+            .update((vec![key("io.x.One"), key("io.x.Two")], false))
+            .await
+            .unwrap();
+        // One has started
+        while me
+            .job
+            .borrow()
+            .as_ref()
+            .is_none_or(|job| job.percent.is_none())
+        {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            me.clone().check((false,)).await.unwrap_err().message(),
+            BUSY
+        );
+        assert!(me.clone().check((true,)).await.is_ok());
+        assert!(me.clone().find_unused(()).await.is_err());
+        assert_eq!(
+            me.clone().stop_queue(()).await.unwrap()["state"]["job"]["stopping"],
+            true
+        );
+        t.idle().await;
+    });
+    assert_eq!(*t.fake.updated.borrow(), ["io.x.One"]);
+    assert_eq!(t.names("apps"), ["Two"]);
+}
+
+#[test]
+fn a_panic_gives_the_place_back() {
+    let t = Test::new("panic");
+    t.run(async {
+        let me = t.service.clone();
+        me.spawn(Kind::Check, |_| async { panic!("a bug") })
+            .unwrap();
+        t.idle().await;
+    });
+    t.check();
+}
+
+#[test]
+fn the_background_check_tells_each_update_once() {
+    let mut t = Test::new("notify");
+    t.tick();
+    let notices = t.notices();
+    assert_eq!(
+        (
+            &notices[0]["kind"],
+            &notices[0]["apps"],
+            &notices[0]["addons"]
+        ),
+        (&json!("available"), &json!(["One", "Two"]), &json!(1))
+    );
+    assert!(t.fake.updated.borrow().is_empty());
+    // not due yet, then due with nothing new, also after a restart
+    let looks = t.fake.looks.get();
+    t.later(23);
+    t.tick();
+    assert_eq!(t.fake.looks.get(), looks);
+    t.later(1);
+    t.tick();
+    assert!(t.fake.looks.get() > looks && t.notices().is_empty());
+    t.restart();
+    t.later(24);
+    t.tick();
+    assert!(t.notices().is_empty());
+    t.fake
+        .with("io.x.One", |r| r.offer = Some(("newer".into(), "3".into())));
+    t.later(24);
+    t.tick();
+    assert_eq!(t.notices().len(), 1);
+}
+
+#[test]
+fn a_notice_nobody_took_is_told_again() {
+    let mut t = Test::new("untaken");
+    t.tick();
+    t.restart();
+    t.later(24);
+    t.tick();
+    assert_eq!(t.notices().len(), 1);
+}
+
+#[test]
+fn what_the_user_saw_in_the_panel_is_not_announced() {
+    let t = Test::new("seen");
+    t.check();
+    t.later(24);
+    t.tick();
+    assert!(t.notices().is_empty());
+}
+
+#[test]
+fn skipped_apps_and_switched_off_notifications_stay_quiet() {
+    let t = Test::new("quiet");
+    t.check();
+    t.run(t.service.clone().set_skipped((key("io.x.One"), true)))
+        .unwrap();
+    assert_eq!(
+        t.service.queue(|_| true),
+        [key("io.x.Two").as_str(), ADDONS]
+    );
+    for id in ["io.x.One", "io.x.Mesa"] {
+        t.fake
+            .with(id, |r| r.offer = Some(("newer".into(), "3".into())));
+    }
+    t.option("notify", json!(false));
+    t.later(24);
+    t.tick();
+    assert!(t.notices().is_empty());
+    t.option("notify", json!(true));
+    t.later(24);
+    t.tick();
+    assert_eq!(t.notices()[0]["apps"], json!(["Two"]));
+    assert!(
+        t.run(t.service.clone().set_skipped(("nothing".into(), true)))
+            .is_err()
+    );
+    t.run(t.service.clone().set_skipped((key("io.x.One"), false)))
+        .unwrap();
+    assert_eq!(t.service.queue(|_| true).len(), 3);
+}
+
+#[test]
+fn nothing_starts_in_the_background_when_it_should_not() {
+    let t = Test::new("wait");
+    t.fake.game_in.set(Some(0));
+    t.tick();
+    t.fake.game_in.set(None);
+    t.fake.offline.set(true);
+    t.tick();
+    t.fake.offline.set(false);
+    t.option("interval", json!(0));
+    t.tick();
+    assert_eq!(t.fake.looks.get(), 0);
+    // back online after days asleep: once
+    t.option("interval", json!(24));
+    t.later(80);
+    t.tick();
+    let looks = t.fake.looks.get();
+    t.tick();
+    assert!(looks > 0 && t.fake.looks.get() == looks);
+}
+
+#[test]
+fn a_failed_check_is_repeated_after_an_hour() {
+    let t = Test::new("retry");
+    *t.fake.dead.borrow_mut() = Some(Error::other("error: odd"));
+    t.tick();
+    assert!(t.state()["error"].as_str().unwrap().contains("odd"));
+    *t.fake.dead.borrow_mut() = None;
+    t.tick();
+    assert!(t.names("apps").is_empty());
+    t.later(1);
+    t.tick();
+    assert_eq!(t.names("apps").len(), 2);
+}
+
+#[test]
+fn a_clock_set_back_does_not_stop_the_checks() {
+    let t = Test::new("clock");
+    t.check();
+    t.later(-48);
+    let looks = t.fake.looks.get();
+    t.tick();
+    assert!(t.fake.looks.get() > looks);
+}
+
+#[test]
+fn automatic_updates_leave_running_apps_and_new_permissions() {
+    let t = Test::new("auto");
+    t.option("auto", json!(true));
+    t.fake
+        .refs
+        .borrow_mut()
+        .push((Scope::System, a_ref(true, "io.x.Three", true)));
+    t.fake
+        .with("io.x.One", |r| r.permissions = vec!["network".into()]);
+    t.fake.running.borrow_mut().insert("io.x.Two".into());
+    t.tick();
+    assert_eq!(*t.fake.updated.borrow(), ["io.x.Three", "io.x.Mesa"]);
+    let notices = t.notices();
+    assert_eq!(
+        (&notices[0]["apps"], &notices[0]["addons"]),
+        (&json!(["One"]), &json!(0))
+    );
+    assert_eq!(
+        (&notices[1]["auto"], &notices[1]["done"]),
+        (&json!(true), &json!(["Three", "Add-ons"]))
+    );
+    // Two follows once it is closed, without a new check in between
+    t.fake.running.borrow_mut().clear();
+    t.tick();
+    assert_eq!(t.fake.updated.borrow().last().unwrap(), "io.x.Two");
+    let count = t.fake.updated.borrow().len();
+    t.tick();
+    assert_eq!(t.fake.updated.borrow().len(), count);
+}
+
+#[test]
+fn a_game_started_meanwhile_puts_the_rest_off() {
+    let t = Test::new("game");
+    t.option("auto", json!(true));
+    t.fake.game_in.set(Some(2)); // once before the check, once before the first item
+    t.tick();
+    assert_eq!(*t.fake.updated.borrow(), ["io.x.One"]);
+    t.fake.game_in.set(None);
+    t.tick();
+    assert_eq!(
+        *t.fake.updated.borrow(),
+        ["io.x.One", "io.x.Two", "io.x.Mesa"]
+    );
+}
+
+#[test]
+fn a_failed_automatic_update_waits_for_the_next_check() {
+    let t = Test::new("tried");
+    t.option("auto", json!(true));
+    for id in ["io.x.One", "io.x.Mesa"] {
+        t.fake.with(id, |r| r.fails = "odd".into());
+    }
+    t.tick();
+    t.tick();
+    assert_eq!(
+        *t.fake.updated.borrow(),
+        ["io.x.One", "io.x.Two", "io.x.Mesa"]
+    );
+    t.later(24);
+    t.tick();
+    assert_eq!(t.fake.updated.borrow().len(), 5);
+}
+
+#[test]
+fn exactly_the_listed_addons_are_removed() {
+    let t = Test::new("unused");
+    t.fake.with("io.x.Mesa", |r| r.unused = true);
+    let find = || t.run(t.service.clone().find_unused(())).unwrap();
+    assert_eq!(find()["state"]["unused"][0]["name"], "Mesa");
+    let seen = vec!["system:io.x.Mesa/stable".to_owned()];
+    let remove = |keys: &Vec<String>| t.run(t.service.clone().remove_unused((keys.clone(),)));
+    assert!(remove(&vec![]).is_err());
+    // another one became unused after the user looked
+    let mut other = a_ref(false, "io.x.Other", false);
+    other.unused = true;
+    t.fake.refs.borrow_mut().push((Scope::System, other));
+    assert!(remove(&seen).unwrap_err().message().contains("has changed"));
+    assert_eq!(t.fake.refs.borrow().len(), 5);
+    assert_eq!(t.state()["unused"].as_array().unwrap().len(), 2);
+    assert!(remove(&seen).is_err());
+    let both = vec![seen[0].clone(), "system:io.x.Other/stable".to_owned()];
+    let answer = remove(&both).unwrap();
+    assert_eq!(
+        (&answer["removed"], &answer["freed"]),
+        (&json!(2), &json!(14))
+    );
+    assert_eq!(answer["state"]["unused"], json!([]));
+    assert_eq!(t.fake.refs.borrow().len(), 3);
+}
+
+#[test]
+fn a_full_disk_keeps_the_settings() {
+    let mut t = Test::new("full");
+    t.option("interval", json!(6));
+    fault::fail_after_bytes(0, fault::ENOSPC);
+    let refused = t.run(t.service.clone().set_option(("interval".into(), json!(12))));
+    fault::clear();
+    assert!(
+        refused
+            .unwrap_err()
+            .message()
+            .contains("could not be saved")
+    );
+    assert_eq!(t.state()["settings"]["interval"], 6);
+    t.restart();
+    assert_eq!(t.state()["settings"]["interval"], 6);
+}
+
+#[test]
+fn the_same_app_twice_is_told_apart() {
+    let t = Test::new("twice");
+    t.fake
+        .refs
+        .borrow_mut()
+        .push((Scope::User, a_ref(true, "io.x.One", true)));
+    t.check();
+    let state = t.state();
+    let ones: Vec<_> = state["apps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|a| a["name"] == "One")
+        .collect();
+    assert_eq!(ones.len(), 2);
+    assert!(ones.iter().all(|a| a["both"] == true));
+}
+
+#[test]
+fn progress_counts_what_is_downloaded() {
+    let at = |step, percent| Progress {
+        step,
+        of: 2,
+        percent,
+    };
+    assert_eq!(overall(&[1, 99], at(1, 100)), 1);
+    assert_eq!(overall(&[1, 99], at(2, 50)), 50);
+    assert_eq!(overall(&[1, 99], at(2, 100)), 100);
+    assert_eq!(overall(&[], at(2, 0)), 50);
+    assert_eq!(overall(&[0, 0], at(1, 50)), 25);
+    assert_eq!(overall(&[u64::MAX, u64::MAX], at(2, 100)), 100);
+}
+
+#[test]
+fn a_failed_update_is_tried_again_also_when_the_panel_is_opened_every_day() {
+    let t = Test::new("again");
+    t.option("auto", json!(true));
+    t.fake.with("io.x.One", |r| r.fails = "odd".into());
+    t.tick();
+    t.fake.with("io.x.One", |r| r.fails = String::new());
+    for _ in 0..2 {
+        t.later(20);
+        t.run(async {
+            t.service.clone().check((true,)).await.unwrap();
+            t.idle().await;
+        });
+        t.tick();
+    }
+    assert_eq!(t.fake.commit("io.x.One"), "new");
+}
+
+#[test]
+fn a_failed_addon_is_not_tried_again_because_another_one_succeeded() {
+    let t = Test::new("addon");
+    t.option("auto", json!(true));
+    let mut other = a_ref(false, "io.x.Other", true);
+    other.fails = "odd".into();
+    t.fake.refs.borrow_mut().push((Scope::System, other));
+    t.tick();
+    let count = t.fake.updated.borrow().len();
+    t.notices();
+    t.tick();
+    assert_eq!(
+        (t.fake.updated.borrow().len(), t.notices().len()),
+        (count, 0)
+    );
+}

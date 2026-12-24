@@ -12,6 +12,8 @@ license, at the tag backend/Cargo.toml names. main.py is DeckyKit-RS's shim, a m
 The release ZIP has the licenses of third-party code in third_party/: decky-api (the license and source of @decky/api,
 which is compiled into dist/index.js) and rust (the Rust crates, the Rust standard library and musl in bin/).
 
+This project is not affiliated with or endorsed by Valve or Flatpak.
+
 Artwork
 
 The logo, icon and banner images listed here are not covered by the GNU General Public License:
@@ -24,3 +26,5 @@ You may copy and redistribute them unchanged together with unmodified versions o
 its unmodified source, and show them to refer to Decky Flatpaks, for example in an article or a plugin store. A modified
 version must use its own artwork: replace these files before you distribute it. A fork on GitHub may keep them while it is
 used only to prepare changes for this repository.
+
+Screenshots may show the Steam interface and app names, which belong to their owners.
