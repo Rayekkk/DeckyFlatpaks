@@ -5,6 +5,7 @@
 import { addEventListener, callable, removeEventListener } from "@decky/api";
 import { errorText, Result, settle } from "@rayek/deckykit/frontend/result";
 import { notify } from "@rayek/deckykit/frontend/ui";
+import { removeShortcuts } from "./steam";
 import { noticeText } from "./text";
 
 export const NAME = "Decky Flatpaks";
@@ -14,12 +15,21 @@ export type Item = { name: string; version: string; new_version: string; size: n
 export type App = Item & { key: string; scope: Scope; both: boolean; permissions: string[]; replaced: string;
   held: boolean; skipped: boolean };
 type Addons = { key: string; scope: Scope; items: Array<Item & { ref: string }> };
-type Known = { key: string; name: string; scope: Scope | null; both: boolean; skipped: boolean; installed: boolean };
-export type Job = { kind: "check" | "update" | "unused" | "remove"; key: string; name: string; index: number; total: number;
+type Known = { key: string; name: string; scope: Scope | null; both: boolean; skipped: boolean; installed: boolean;
+  version: string; size: number };
+/** What a run did with its apps. */
+export type What = "update" | "install" | "uninstall";
+export type Job = { kind: "check" | "unused" | "remove" | "look" | What; key: string; name: string; index: number; total: number;
   percent: number | null; stopping: boolean };
-/** `partial`: not `ok` only because of an add-on; the app itself is updated. */
-type Done = { key: string; name: string; ok: boolean; partial: boolean; error: string; restart: boolean };
+/** `partial`: not `ok` only because of an add-on; the app itself is updated or installed. */
+export type Done = { kind: What; key: string; name: string; ok: boolean; partial: boolean; error: string; restart: boolean };
 export type Unused = { scope: Scope; id: string; branch: string; name: string; size: number };
+/** An app that can be installed, and where to and from: `key` is the one it has once it is installed there. */
+export type Place = { key: string; scope: Scope; source: string };
+export type Listed = { ref: string; name: string; description: string; version: string; size: number; places: Place[] };
+export type Found = { items: Listed[]; more: number; problem: string };
+/** What installing an app downloads and allows. */
+export type Offer = { key: string; source: string; permissions: string[]; size: number };
 export type State = {
   version: string; home: string;
   settings: { interval: number; notify: boolean; auto: boolean };
@@ -36,9 +46,9 @@ export type State = {
 };
 export type Notice =
   | { kind: "available"; apps: string[]; addons: number }
-  | { kind: "finished"; auto: boolean; done: string[]; partial: string[]; failed: string[]; restart: string[] };
+  | { kind: "finished"; what: What; auto: boolean; keys: string[]; done: string[]; partial: string[]; failed: string[]; restart: string[] };
 
-type Answer = Result<State> & { removed?: number; freed?: number };
+type Answer = Result<State> & { removed?: number; freed?: number; found?: Found; offer?: Offer };
 
 const getState = callable<[], Answer>("get_state");
 const check = callable<[soft: boolean], Answer>("check");
@@ -48,6 +58,10 @@ const update = callable<[keys: string[], accepted: Accepted | null], Answer>("up
 const stopQueue = callable<[], Answer>("stop_queue");
 const setOption = callable<[name: string, value: number | boolean], Answer>("set_option");
 const setSkipped = callable<[key: string, on: boolean], Answer>("set_skipped");
+const search = callable<[text: string], Answer>("search");
+const lookAt = callable<[key: string, source: string], Answer>("look_at");
+const install = callable<[key: string, source: string, accepted: string[]], Answer>("install");
+const uninstall = callable<[key: string], Answer>("uninstall");
 const findUnused = callable<[], Answer>("find_unused");
 const removeUnused = callable<[keys: string[]], Answer>("remove_unused");
 const takeNotices = callable<[], Result<Notice[]>>("take_notices");
@@ -58,10 +72,13 @@ export type View = {
   error: string;
   /** Control: why its last change was refused. */
   refused: Record<string, string>;
+  /** The last search, kept while its results are opened one after another. */
+  search: { text: string; busy: boolean; found: Found | null };
+  offer: Offer | null;
 };
 
 export class Store {
-  private view: View = { state: null, error: "", refused: {} };
+  private view: View = { state: null, error: "", refused: {}, search: { text: "", busy: false, found: null }, offer: null };
   private listeners = new Set<() => void>();
   private asked = 0;
   private shown = 0;
@@ -108,6 +125,8 @@ export class Store {
     const answer = await settle(takeNotices());
     if (this.closed) return;
     for (const notice of answer.state ?? []) {
+      // a shortcut to nothing would stay in the library; Steam's trouble with it is no reason to be silent
+      if (notice.kind === "finished" && notice.what === "uninstall") notice.keys.forEach(key => void removeShortcuts(key).catch(console.warn));
       if (notice.kind === "finished" ? this.showsResults && !notice.auto : this.visible) continue;
       notify(NAME, noticeText(notice));
     }
@@ -152,6 +171,22 @@ export class Store {
   stopQueue = () => this.ask("update", stopQueue());
   setOption = (name: string, value: number | boolean) => this.ask(name, setOption(name, value));
   setSkipped = (key: string, on: boolean) => this.ask(key, setSkipped(key, on));
+  type = (text: string) => this.publish({ search: { ...this.view.search, text } });
+  search = async () => {
+    const { text, busy } = this.view.search;
+    if (busy) return;
+    this.publish({ search: { text, busy: true, found: null } });
+    const answer = await this.ask("search", search(text));
+    this.publish({ search: { ...this.view.search, busy: false, found: answer.found ?? null } });
+  };
+  /** Of another place the old answer says nothing. */
+  lookAt = async (place: Place) => {
+    this.publish({ offer: null });
+    const answer = await this.ask("offer", lookAt(place.key, place.source));
+    if (answer.offer) this.publish({ offer: answer.offer });
+  };
+  install = (offer: Offer) => this.ask("offer", install(offer.key, offer.source, offer.permissions));
+  uninstall = (key: string) => this.ask("uninstall", uninstall(key));
   findUnused = () => this.ask("unused", findUnused());
   removeUnused = (unused: Unused[]) => {
     this.removing = true;

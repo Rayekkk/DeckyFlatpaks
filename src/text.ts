@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 // What the panel says about the backend's state, apart from the panel so that it can be read and tested in one place.
-import type { App, Item, Notice, State } from "./store";
+import type { App, Done, Item, Notice, State, What } from "./store";
 
 const count = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
 
@@ -83,10 +83,20 @@ export const jobLine = (state: State): { title: string; text: string } => {
   if (job.kind === "check") return { title: "Checking for updates…", text: "" };
   if (job.kind === "unused") return { title: "Looking for unused add-ons…", text: "" };
   if (job.kind === "remove") return { title: "Removing unused add-ons…", text: "" };
+  if (job.kind === "look") return { title: "Reading what it needs…", text: "" };
+  if (job.kind === "uninstall") return { title: `Uninstalling ${job.name}…`, text: "" };
   const place = job.total > 1 ? `${job.index} of ${job.total}` : "";
-  return { title: job.name ? `Updating ${job.name}…` : "Updating…",
+  return { title: job.kind === "install" ? `Installing ${job.name}…` : job.name ? `Updating ${job.name}…` : "Updating…",
     text: join(place, job.percent == null ? "Preparing" : `${job.percent}%`, job.stopping && "Stops after this one") };
 };
+
+/** How a run is called, and what is said of an app it was done with, only in part, or not at all. */
+export const RUNS: Record<What, { title: string; done: string; partial: string; failed: string }> = {
+  update: { title: "Last update", done: "Updated", partial: "Updated, but not all add-ons", failed: "Not updated" },
+  install: { title: "Last installation", done: "Installed", partial: "Installed, but not all add-ons", failed: "Not installed" },
+  uninstall: { title: "Last removal", done: "Uninstalled", partial: "", failed: "Not uninstalled" },
+};
+export const trouble = (done: Done) => RUNS[done.kind][done.partial ? "partial" : "failed"];
 
 export const INTERVALS: Array<{ data: number; label: string }> = [
   { data: 0, label: "Never" }, { data: 6, label: "Every 6 hours" }, { data: 12, label: "Every 12 hours" },
@@ -100,10 +110,11 @@ export const noticeText = (notice: Notice): string => {
     if (!notice.apps.length) return `${addons} available.`;
     return `Updates for ${names(notice.apps)}${addons && `, and ${addons}`}.`;
   }
+  const { done } = RUNS[notice.what];
   return [
-    notice.done.length && `Updated ${names(notice.done)}.`,
-    notice.partial.length && `Not all add-ons of ${names(notice.partial)} were updated.`,
-    notice.failed.length && `Could not update ${names(notice.failed)}.`,
+    notice.done.length && `${done} ${names(notice.done)}.`,
+    notice.partial.length && `Not all add-ons of ${names(notice.partial)} were ${done.toLowerCase()}.`,
+    notice.failed.length && `Could not ${notice.what} ${names(notice.failed)}.`,
     notice.restart.length && `Restart ${names(notice.restart)} to use the new version.`,
   ].filter(Boolean).join(" ");
 };

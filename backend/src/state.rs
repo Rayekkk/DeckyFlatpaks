@@ -135,8 +135,11 @@ pub struct Known {
     pub key: String,
     pub id: String,
     pub name: String,
-    /// The source it came from; empty in a check saved by an older version.
+    /// The source it came from; empty in a check saved by an older version, as are the two below.
     pub origin: String,
+    pub version: String,
+    /// What it takes on the disk, without its data.
+    pub size: u64,
 }
 
 impl Known {
@@ -146,6 +149,8 @@ impl Known {
             id: i.id.clone(),
             name: i.name.clone(),
             origin: i.origin.clone(),
+            version: i.version.clone(),
+            size: i.size,
         }
     }
 }
@@ -180,6 +185,22 @@ pub struct Checked {
     pub error: String,
     /// The updates the user already heard of.
     pub notified: BTreeSet<String>,
+}
+
+impl Found {
+    /// After an app was installed or removed: what is installed now, and nothing about what is gone.
+    pub fn take_over(&mut self, scope: Scope, installed: &[Installed]) {
+        let apps = installed.iter().filter(|i| i.app);
+        self.installed = apps.map(|i| Known::new(scope, i)).collect();
+        let keys: BTreeSet<String> = installed
+            .iter()
+            .map(|i| app_key(scope, &i.full_ref()))
+            .collect();
+        self.apps.retain(|app| keys.contains(&app.key));
+        self.addons
+            .retain(|addon| keys.contains(&app_key(scope, &addon.full_ref)));
+        self.unreachable.retain(|lost| keys.contains(&lost.key));
+    }
 }
 
 impl Checked {

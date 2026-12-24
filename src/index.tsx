@@ -1,19 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 import { callable, definePlugin } from "@decky/api";
-import { Field, PanelSection, PanelSectionRow, ProgressBar, staticClasses, useQuickAccessVisible } from "@decky/ui";
+import { Field, PanelSection, PanelSectionRow, ProgressBar, staticClasses, TextField, useQuickAccessVisible } from "@decky/ui";
 import { AboutPage, UpdateBanner, UpdateChannel, UpdateCheck, UpdateController, UpdateDownload, UpdateSection } from "@rayek/deckykit/frontend/about";
 import { ActionButton, colors, confirmAction, Icon, infoRow, notify, PageHeader, PageShell, SectionLink, Select, statusPlaceholder, Switch, useKeptState } from "@rayek/deckykit/frontend/ui";
 import { FC, ReactNode, useEffect, useRef, useState } from "react";
+import { addShortcut, canAdd, shortcuts } from "./steam";
 import { App, NAME, State, Store, View } from "./store";
-import { addonItems, appLine, appName, change, INTERVALS, jobLine, names, ready, size, status, total, unreachable, upTo } from "./text";
+import { addonItems, appLine, appName, change, INTERVALS, jobLine, names, ready, RUNS, size, status, total, trouble, unreachable, upTo } from "./text";
 
 declare const __PLUGIN_VERSION__: string;  // plugin.json's version, put in place by rollup.config.js
 
 const checkUpdates = callable<[channel?: UpdateChannel], UpdateCheck>("updates_check");
 const downloadUpdate = callable<[version: string, channel?: UpdateChannel], UpdateDownload>("updates_download");
 
-type Page = { at: "main" | "addons" | "settings" | "skipped" | "unused" | "about" } | { at: "app"; key: string; name: string };
+type Page = { at: "main" | "addons" | "settings" | "skipped" | "unused" | "about" | "apps" | "search" }
+  | { at: "app"; key: string; name: string; from: "main" | "apps" } | { at: "offer"; ref: string; name: string };
 type Props = { store: Store; view: View; state: State };
 
 const warn = (text: string) => <span style={{ color: colors.warning }}>{text}</span>;
@@ -26,6 +28,8 @@ const BoxIcon = <><path d="M12 3l8 4.5v9L12 21l-8-4.5v-9z" /><path d="M4 7.5l8 4
 const PartsIcon = <><rect x="4" y="4" width="7" height="7" rx="1" /><rect x="13" y="13" width="7" height="7" rx="1" /><path d="M13 7.5h7M4 16.5h7" /></>;
 const GearIcon = <><path d="M4 7h9m5 0h2M4 17h2m5 0h9" /><circle cx="15.5" cy="7" r="2.5" /><circle cx="8.5" cy="17" r="2.5" /></>;
 const BroomIcon = <path d="M5 7h14M9 7V4h6v3m-8 0l1 13h8l1-13" />;
+const AppsIcon = <><rect x="4" y="4" width="7" height="7" rx="1" /><rect x="13" y="4" width="7" height="7" rx="1" /><rect x="4" y="13" width="7" height="7" rx="1" /><rect x="13" y="13" width="7" height="7" rx="1" /></>;
+const SearchIcon = <><circle cx="11" cy="11" r="6.5" /><path d="M16 16l4.5 4.5" /></>;
 const InfoIcon = <><circle cx="12" cy="12" r="9" /><path d="M12 11v6m0-10h.01" /></>;
 
 /** Starts an update. New permissions are shown and agreed to first.
@@ -58,10 +62,10 @@ const JobRow: FC<Props> = ({ store, state }) => {
 const Results: FC<{ state: State }> = ({ state }) => {
   const done = state.results.filter(r => r.ok), failed = state.results.filter(r => !r.ok), restart = state.results.filter(r => r.restart);
   if (!state.results.length) return null;
-  return <PanelSection title="Last update">
-    {failed.map(r => <div key={r.key}>{infoRow(warn(`${r.partial ? "Updated, but not all add-ons" : "Not updated"}: ${r.name}`), r.error)}</div>)}
+  return <PanelSection title={RUNS[state.results[0].kind].title}>
+    {failed.map(r => <div key={r.key}>{infoRow(warn(`${trouble(r)}: ${r.name}`), r.error)}</div>)}
     {!!restart.length && infoRow(`Restart ${names(restart.map(r => r.name))}`, "The new version starts the next time you open it.")}
-    {!!done.length && infoRow("Updated", done.map(r => r.name).join(", "))}
+    {!!done.length && infoRow(RUNS[done[0].kind].done, done.map(r => r.name).join(", "))}
   </PanelSection>;
 };
 
@@ -72,7 +76,7 @@ const Main: FC<Props & { left: string; open(page: Page): void }> = ({ store, vie
   const checking = state.job?.kind === "check" && !!state.tried_at, busy = !!state.job && !checking;
   const keys = [...apps.map(app => app.key), ...state.addons.map(group => group.key)];
   // the row of an updated app is gone, so the D-pad goes to one that is always there
-  const rows = [...state.apps.map(app => app.key), ...(parts.length ? ["addons"] : []), "settings", "unused", "about"];
+  const rows = [...state.apps.map(app => app.key), ...(parts.length ? ["addons"] : []), "apps", "search", "settings", "unused", "about"];
   const back = !left || rows.includes(left) ? left : "settings";
   return <>
     <PanelSection title="Updates">
@@ -91,12 +95,18 @@ const Main: FC<Props & { left: string; open(page: Page): void }> = ({ store, vie
     <Results state={state} />
     {!!(state.apps.length || parts.length || state.held_addons.length || state.unreachable.length) && <PanelSection title="Available">
       {state.apps.map(app => <SectionLink key={app.key} title={appName(app)} icon={BoxIcon} description={appLine(app)}
-        focus={back === app.key && visible} onOpen={() => open({ at: "app", key: app.key, name: appName(app) })} />)}
+        focus={back === app.key && visible} onOpen={() => open({ at: "app", key: app.key, name: appName(app), from: "main" })} />)}
       {!!parts.length && <SectionLink title="Add-ons" icon={PartsIcon} focus={back === "addons" && visible}
         description={`${parts.length} · ${upTo(total(parts))}`} onOpen={() => open({ at: "addons" })} />}
       {!!state.held_addons.length && infoRow("Add-ons held back in Flatpak", names(state.held_addons))}
       {unreachable(state).map(line => <div key={line}>{infoRow("Cannot be checked", line)}</div>)}
     </PanelSection>}
+    <PanelSection title="Apps">
+      <SectionLink title="Installed apps" icon={AppsIcon} focus={back === "apps" && visible} onOpen={() => open({ at: "apps" })}
+        description={String(state.installed.filter(app => app.installed).length)} />
+      <SectionLink title="Install an app" icon={SearchIcon} focus={back === "search" && visible} onOpen={() => open({ at: "search" })}
+        description="Search by name" />
+    </PanelSection>
     <PanelSection title="More">
       <SectionLink title="Settings" icon={GearIcon} focus={back === "settings" && visible} onOpen={() => open({ at: "settings" })}
         description={`${INTERVALS.find(i => i.data === state.settings.interval)?.label} · automatic updates ${state.settings.auto && state.settings.interval ? "on" : "off"}`} />
@@ -108,22 +118,49 @@ const Main: FC<Props & { left: string; open(page: Page): void }> = ({ store, vie
   </>;
 };
 
+/** The way to start the app in Gaming Mode. */
+const SteamRow: FC<{ app: { key: string; name: string } }> = ({ app }) => {
+  const [added, setAdded] = useState<boolean | null>(null), [busy, setBusy] = useState(false), [error, setError] = useState("");
+  useEffect(() => {
+    let here = true;
+    shortcuts(app.key).then(found => { if (here) setAdded(found.length > 0); }, console.warn);
+    return () => { here = false; };
+  }, [app.key]);
+  if (added == null || !canAdd()) return null;
+  if (added) return infoRow("In your Steam library", "Start it from there, under Non-Steam.");
+  const add = async () => {
+    setBusy(true);
+    setError("");
+    const done = await addShortcut(app.key, app.name).catch(() => false);
+    setBusy(false);
+    if (done) setAdded(true); else setError("Steam did not add it. Try again.");
+  };
+  return <PanelSectionRow>
+    <ActionButton disabled={busy} onClick={() => void add()} description={described("Then it starts in Gaming Mode like a game.", error)}>
+      {busy ? "Adding…" : "Add to Steam"}</ActionButton>
+  </PanelSectionRow>;
+};
+
 const AppPage: FC<Props & { page: { key: string; name: string } }> = ({ store, view, state, page }) => {
   const app = state.apps.find(a => a.key === page.key);
   const done = state.results.find(r => r.key === page.key);
   const mine = state.job?.key === page.key;
   const known = state.installed.find(a => a.key === page.key), skipped = known?.skipped ?? false;
+  const remove = () => confirmAction(`Uninstall ${page.name}?`,
+    "Its settings and saved data stay on the console. A shortcut this plugin added to Steam is removed too.",
+    "Uninstall", () => void store.uninstall(page.key), { destructive: true });
   const failed = !!done && !done.ok, unsure = !!state.error || !!state.problems.length;
   return <PanelSection>
-    {mine && state.job?.kind === "update" ? <JobRow store={store} view={view} state={state} /> : <>
-      {failed && infoRow(warn(done.partial ? "Updated, but not all add-ons" : "Not updated"), done.error)}
+    {mine ? <JobRow store={store} view={view} state={state} /> : <>
+      {failed && infoRow(warn(trouble(done)), done.error)}
       {done?.partial && done.restart && infoRow(`Restart ${done.name}`, "The new version starts the next time you open it.")}
       {app ? infoRow("Update", [change(app), upTo(app.size)].filter(Boolean).join(" · "))
         : !known?.installed ? infoRow("Not installed any more")
+        : done?.kind === "install" ? infoRow("Installed", known.version || undefined)
         : done?.ok ? infoRow("Up to date", done.restart ? "Restart the app to use the new version." : undefined)
         : state.unreachable.some(item => item.key === page.key) ? infoRow("Not known", "It has no working source.")
         : unsure ? infoRow(warn("Not known"), "Not everything was checked. The main page says why.")
-        : !failed && infoRow("Up to date")}
+        : !failed && infoRow("Up to date", known.version || undefined)}
       {app?.held && infoRow("Held back in Flatpak", "This console's Flatpak settings say not to update it (flatpak mask).")}
       {app?.replaced && infoRow(warn("Replaced by another app"), `Its developers moved to ${app.replaced}. Switch to it in Discover in Desktop Mode.`)}
       {app && !!app.permissions.length && infoRow(warn("Asks for new permissions"), app.permissions.join(", "))}
@@ -136,6 +173,89 @@ const AppPage: FC<Props & { page: { key: string; name: string } }> = ({ store, v
       <Switch label="Skip this app" checked={skipped} onChange={on => store.setSkipped(page.key, on)}
         description={described("Left out of Update all, automatic updates, and notifications.", view.refused[page.key])} />
     </PanelSectionRow>}
+    {known?.installed && !mine && <>
+      <SteamRow app={{ key: page.key, name: known.name }} />
+      <PanelSectionRow>
+        <ActionButton disabled={!!state.job} onClick={remove}
+          description={described(known.size ? `Takes ${size(known.size)}` : undefined, view.refused.uninstall)}>Uninstall</ActionButton>
+      </PanelSectionRow>
+    </>}
+  </PanelSection>;
+};
+
+const AppsPage: FC<Props & { left: string; open(page: Page): void }> = ({ state, left, open }) => {
+  const visible = useQuickAccessVisible(), apps = state.installed.filter(app => app.installed);
+  return <PanelSection>
+    {!apps.length && infoRow("No Flatpak apps found", "Check for updates on the main page first.")}
+    {apps.map(app => <SectionLink key={app.key} title={appName(app)} focus={left === app.key && visible}
+      description={[app.version, app.size ? size(app.size) : "", app.skipped && "Skipped"].filter(Boolean).join(" · ")}
+      onOpen={() => open({ at: "app", key: app.key, name: appName(app), from: "apps" })} />)}
+  </PanelSection>;
+};
+
+const SearchPage: FC<Props & { left: string; open(page: Page): void }> = ({ store, view, state, left, open }) => {
+  const visible = useQuickAccessVisible();
+  const { text, busy, found } = view.search;
+  const has = (key: string) => state.installed.some(app => app.installed && app.key === key);
+  return <>
+    <PanelSection>
+      <PanelSectionRow>
+        <TextField label="Name or a few words" value={text} onChange={event => store.type(event.target.value)}
+          onKeyDown={event => { if (event.key === "Enter") void store.search(); }} />
+      </PanelSectionRow>
+      <PanelSectionRow>
+        <ActionButton disabled={busy || !text.trim()} onClick={() => void store.search()}
+          description={view.refused.search && described("", view.refused.search)}>{busy ? "Searching…" : "Search"}</ActionButton>
+      </PanelSectionRow>
+    </PanelSection>
+    {found && <PanelSection title="Results">
+      {found.problem && infoRow(warn("Not everything was searched"), found.problem)}
+      {!found.items.length && !found.problem && infoRow("Nothing found", "Try another word. App descriptions are in English.")}
+      {found.items.map(app => <SectionLink key={app.ref} title={app.name} focus={left === app.ref && visible}
+        description={[app.places.some(place => has(place.key)) && "Installed", app.description].filter(Boolean).join(" · ")}
+        onOpen={() => open({ at: "offer", ref: app.ref, name: app.name })} />)}
+      {!!found.more && infoRow(`${found.more} more`, "Add a word to narrow the search.")}
+    </PanelSection>}
+  </>;
+};
+
+/** An app that may be installed: nothing is, before what it asks for was on the screen. */
+const OfferPage: FC<Props & { page: { ref: string; name: string } }> = ({ store, view, state, page }) => {
+  const [at, setAt] = useState(0);
+  const asked = useRef("");  // the place that was asked about in this visit
+  const app = view.search.found?.items.find(item => item.ref === page.ref);
+  const here = app?.places.find(p => state.installed.some(known => known.installed && known.key === p.key));
+  const place = app?.places[at], running = !!state.job;
+  const id = place ? `${place.key} ${place.source}` : "";
+  useEffect(() => {
+    if (!place || here || running || asked.current === id) return;
+    asked.current = id;
+    void store.lookAt(place);
+  }, [id, running, !here]);
+  if (here) return <AppPage store={store} view={view} state={state} page={{ key: here.key, name: page.name }} />;
+  if (!app || !place) return <PanelSection>{infoRow("Not known any more", "Go back and search again.")}</PanelSection>;
+  const offer = view.offer?.key === place.key && view.offer.source === place.source ? view.offer : null;
+  const failed = state.results.find(r => r.key === place.key && !r.ok), refused = view.refused.offer;
+  const again = () => void store.lookAt(place);
+  return <PanelSection>
+    {infoRow([app.name, app.version].filter(Boolean).join(" "), app.description)}
+    {app.places.length > 1 && !running && <PanelSectionRow>
+      <Select layout="below" label="Install for" selectedOption={at} onChange={option => setAt(option.data)}
+        rgOptions={app.places.map((p, data) => ({ data, label: `${p.scope === "system" ? "Everyone (system)" : "Only you (user)"} · ${p.source}` }))} />
+    </PanelSectionRow>}
+    {running ? <JobRow store={store} view={view} state={state} /> : <>
+      {failed && infoRow(warn(trouble(failed)), failed.error)}
+      {refused && infoRow(warn("Could not complete"), refused)}
+      {offer && <>
+        {infoRow("What it may use", offer.permissions.join(", ") || "Nothing outside its sandbox")}
+        {infoRow("Download", upTo(offer.size))}
+        {infoRow("Source", `${offer.source} · ${app.ref.split("/")[1]}`)}
+      </>}
+      <PanelSectionRow>
+        {offer ? <ActionButton onClick={() => void store.install(offer)}>Install</ActionButton>
+          : <ActionButton disabled={!refused} onClick={again}>{refused ? "Try again" : "Reading what it needs…"}</ActionButton>}
+      </PanelSectionRow>
+    </>}
   </PanelSection>;
 };
 
@@ -222,7 +342,7 @@ const UnusedPage: FC<Props> = ({ store, view, state }) => {
   </PanelSection>;
 };
 
-const TITLES = { addons: "Add-ons", settings: "Settings", skipped: "Skipped apps", unused: "Unused add-ons", about: "About" };
+const TITLES = { apps: "Installed apps", search: "Install an app", addons: "Add-ons", settings: "Settings", skipped: "Skipped apps", unused: "Unused add-ons", about: "About" };
 
 const Content: FC<{ store: Store; updates: UpdateController }> = ({ store, updates }) => {
   const [view, setView] = useState(store.get());
@@ -250,20 +370,28 @@ const Content: FC<{ store: Store; updates: UpdateController }> = ({ store, updat
     {error && <PanelSection>{infoRow(warn("The panel could not be refreshed"), error)}</PanelSection>}
     <Main {...props} left={left} open={setPage} />
   </>;
+  const parent = page.at === "skipped" ? "settings" : page.at === "offer" ? "search" : page.at === "app" ? page.from ?? "main" : "main";
+  const nested = { left, open: (next: Page) => { setLeft(""); setPage(next); } };
   const close = () => {
-    setLeft(page.at === "app" ? page.key : page.at);
-    setPage({ at: page.at === "skipped" ? "settings" : "main" });
+    setLeft(page.at === "app" ? page.key : page.at === "offer" ? page.ref : page.at);
+    setPage({ at: parent });
   };
+  // a row of this page takes the D-pad back, if it is still there
+  const returned = page.at === "settings" ? left === "skipped" : page.at === "apps" ? state.installed.some(app => app.installed && app.key === left)
+    : page.at === "search" && !!view.search.found?.items.some(item => item.ref === left);
   return <PageShell key={page.at} onBack={close}>
-    <PageHeader title={page.at === "app" ? page.name : TITLES[page.at]} back={page.at === "skipped" ? "Settings" : NAME}
-      onBack={close} focus={visible && !(page.at === "settings" && left === "skipped")} />
+    <PageHeader title={page.at === "app" || page.at === "offer" ? page.name : TITLES[page.at]}
+      back={parent === "main" ? NAME : TITLES[parent]} onBack={close} focus={visible && !returned} />
+    {page.at === "apps" && <AppsPage {...props} {...nested} />}
+    {page.at === "search" && <SearchPage {...props} {...nested} />}
+    {page.at === "offer" && <OfferPage {...props} page={page} />}
     {page.at === "app" && <AppPage {...props} page={page} />}
     {page.at === "addons" && <AddonsPage {...props} />}
-    {page.at === "settings" && <SettingsPage {...props} left={left} open={next => { setLeft(""); setPage(next); }} />}
+    {page.at === "settings" && <SettingsPage {...props} {...nested} />}
     {page.at === "skipped" && <SkippedPage {...props} />}
     {page.at === "unused" && <UnusedPage {...props} />}
     {page.at === "about" && <AboutPage name={NAME} version={state.version} license="GPL-3.0-or-later"
-      source="github.com/Rayekkk/DeckyFlatpaks" description="Keeps Flatpak apps up to date without leaving Gaming Mode."
+      source="github.com/Rayekkk/DeckyFlatpaks" description="Updates, installs and removes Flatpak apps without leaving Gaming Mode."
       notes="Copyright (c) 2026 Rayek. Not affiliated with or endorsed by Valve or Flatpak." updates={updates} home={state.home} />}
   </PageShell>;
 };

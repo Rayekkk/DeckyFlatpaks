@@ -116,6 +116,43 @@ fn permissions_cannot_be_hidden_by_their_names() {
 }
 
 #[test]
+fn a_new_app_shows_all_it_asks_for() {
+    let plan = parse_plan(
+        "Looking for matches…\n\nio.x.One permissions:\n    ipc\tnetwork\tfile access [1]\n\n    [1] host\n\n\n 1.\t   \tio.x.One\tstable\ti\tlab\t< 2.0 MB\n\n",
+    );
+    assert!(!plan.garbled);
+    assert_eq!(
+        plan.permissions["io.x.One"],
+        ["ipc", "network", "file access: host"]
+    );
+}
+
+#[test]
+fn the_catalogue_keeps_what_can_be_installed() {
+    let entry = |full_ref: &str, origin: &str, name: &str| {
+        dk::json!({"ref": full_ref, "origin": origin, "name": name, "description": "a\nb",
+            "version": "1", "download_size": "2.5\u{a0}MB"})
+    };
+    let output = dk::json!([
+        entry("app/io.x.One/x86_64/stable", "lab", "One"),
+        entry("app/io.x.Two/x86_64/stable", "lab", ""),
+        entry("runtime/io.x.Theme/x86_64/1", "lab", "Theme"),
+        entry("app/../x86_64/stable", "lab", "Path"),
+        entry("app/io.x.Three/x86_64/stable", "--from", "Option"),
+        entry("app/io.x.Four/x86_64/stable", "https://x.org/a", "Address"),
+        {"name": "No ref"}, 3
+    ]);
+    let apps = parse_catalog(output.to_string().as_bytes()).unwrap();
+    let names: Vec<&str> = apps.iter().map(|app| app.name.as_str()).collect();
+    assert_eq!(names, ["One", "io.x.Two"]);
+    assert_eq!(
+        (apps[0].size, apps[0].description.as_str()),
+        (2_500_000, "a b")
+    );
+    assert!(parse_catalog(b"{").is_err());
+}
+
+#[test]
 fn another_architecture_has_a_cell_of_its_own() {
     let step = parse_plan(" 1.\t   \tio.dfp.One\ti386\tstable\tu\tlab\t< 1.0\u{a0}GB").steps;
     assert_eq!(

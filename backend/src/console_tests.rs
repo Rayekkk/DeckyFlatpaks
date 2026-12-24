@@ -293,6 +293,46 @@ echo '[{{"ref":"app/io.x.One/x86_64/stable","version":"2","commit":"new"}}]'"#,
     }
 
     #[test]
+    fn an_app_is_installed_and_removed_by_its_whole_ref() {
+        let folder = Folder::new("install");
+        let row = |op| format!(r"printf ' 1.\t \tio.x.One\tstable\t{op}\n\n'");
+        let script = |op| {
+            format!(
+                "echo \"$*\" > '{0}/args'\n{1}\nprintf 'Proceed with these changes to the system installation? [Y/n]: '; read a; echo \"$a\" > '{0}/answer'",
+                folder.0.display(),
+                row(op)
+            )
+        };
+        let said = |name: &str| std::fs::read_to_string(folder.0.join(name)).unwrap();
+        let one = "app/io.x.One/x86_64/stable";
+        for scope in Scope::ALL {
+            let place = scope.as_str();
+            let system = console(&folder, &script(r"i\tlab\t< 2 MB"));
+            let mut say = Say(true, vec![]);
+            let outcome = block_on(system.install(scope, "lab", one, &mut say)).unwrap();
+            assert!(outcome.finished);
+            assert_eq!(said("args"), format!("install --{place} -- lab {one}\n"));
+            let outcome = block_on(system.install(scope, "lab", one, &mut Look)).unwrap();
+            assert!(outcome.understood && !outcome.finished);
+            assert_eq!(said("answer"), "n\n");
+            let system = console(&folder, &script("r"));
+            let outcome = block_on(system.uninstall(scope, one, &mut say)).unwrap();
+            assert!(outcome.finished);
+            assert_eq!(said("args"), format!("uninstall --{place} -- {one}\n"));
+        }
+    }
+
+    #[test]
+    fn the_catalogue_has_only_apps() {
+        let folder = Folder::new("shop");
+        let script = r#"[ "$*" = "remote-ls --user --app --json --columns=ref,origin,name,description,version,download-size" ] || exit 1
+echo '[{"ref":"app/io.x.One/x86_64/stable","origin":"lab","name":"One","description":"d","version":"1","download_size":"2 kB"}]'"#;
+        let apps = block_on(console(&folder, script).catalog(Scope::User)).unwrap();
+        assert_eq!((apps[0].name.as_str(), apps[0].size), ("One", 2000));
+        assert!(block_on(console(&folder, "exit 1").catalog(Scope::User)).is_err());
+    }
+
+    #[test]
     fn a_language_is_named_only_when_flatpak_knows_none() {
         let folder = Folder::new("language");
         let mut system = console(&folder, "");

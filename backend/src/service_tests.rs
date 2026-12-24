@@ -6,7 +6,7 @@
 use dk::fs::fault;
 
 use super::*;
-use crate::parse::{Offer, Step};
+use crate::parse::{Listed, Offer, Step};
 
 const ARCH: &str = std::env::consts::ARCH;
 
@@ -49,6 +49,16 @@ struct Fake {
     /// The refs of each real update, in order.
     updated: RefCell<Vec<String>>,
     looks: Cell<u32>,
+    /// What can be installed; `asks` is what the plan of any of it says about permissions.
+    shop: RefCell<Vec<(Scope, Listed)>>,
+    asks: RefCell<Vec<String>>,
+    read: Cell<u32>,
+    /// The installation whose catalogue cannot be read.
+    closed: Cell<Option<Scope>>,
+    /// One more row in the plan of an installation or a removal.
+    extra: RefCell<Option<Step>>,
+    /// Why neither of them works.
+    stuck: RefCell<String>,
     dead: RefCell<Option<Error>>,
 }
 
@@ -123,6 +133,62 @@ impl Console for Rc<Fake> {
                 })
             })
             .collect())
+    }
+    async fn catalog(&self, scope: Scope) -> Result<Vec<Listed>, Error> {
+        self.read.set(self.read.get() + 1);
+        if self.closed.get() == Some(scope) {
+            return Err(Error::other("error: Could not connect"));
+        }
+        let shop = self.shop.borrow();
+        let mine = shop.iter().filter(|(s, _)| *s == scope);
+        Ok(mine.map(|(_, app)| app.clone()).collect())
+    }
+    async fn install(
+        &self,
+        scope: Scope,
+        source: &str,
+        full_ref: &str,
+        watcher: &mut dyn Watcher,
+    ) -> Result<Outcome, Error> {
+        assert_eq!(source, "lab");
+        let id = id_of(full_ref);
+        let mut outcome = Outcome {
+            understood: true,
+            errors: self.stuck.borrow().clone(),
+            ..Outcome::default()
+        };
+        outcome.plan.steps.push(step(Op::Install, id));
+        outcome.plan.steps.extend(self.extra.borrow().clone());
+        let asks = self.asks.borrow().clone();
+        if !asks.is_empty() {
+            outcome.plan.permissions.insert(id.into(), asks);
+        }
+        tokio::task::yield_now().await;
+        if watcher.agree(&outcome.plan) && outcome.errors.is_empty() {
+            self.refs.borrow_mut().push((scope, a_ref(true, id, false)));
+            outcome.finished = true;
+        }
+        Ok(outcome)
+    }
+    async fn uninstall(
+        &self,
+        scope: Scope,
+        full_ref: &str,
+        watcher: &mut dyn Watcher,
+    ) -> Result<Outcome, Error> {
+        let mut outcome = Outcome {
+            understood: true,
+            errors: self.stuck.borrow().clone(),
+            ..Outcome::default()
+        };
+        outcome.plan.steps.push(step(Op::Remove, id_of(full_ref)));
+        outcome.plan.steps.extend(self.extra.borrow().clone());
+        if watcher.agree(&outcome.plan) && outcome.errors.is_empty() {
+            let gone = |(s, r): &(Scope, Ref)| *s == scope && r.installed.full_ref() == full_ref;
+            self.refs.borrow_mut().retain(|r| !gone(r));
+            outcome.finished = true;
+        }
+        Ok(outcome)
     }
     async fn has_masks(&self, scope: Scope) -> Result<bool, Error> {
         Ok(self
@@ -247,6 +313,16 @@ impl Console for Rc<Fake> {
     }
 }
 
+fn step(op: Op, id: &str) -> Step {
+    Step {
+        op,
+        id: id.into(),
+        arch: None,
+        branch: "stable".into(),
+        size: 1_000_000,
+    }
+}
+
 fn a_ref(app: bool, id: &str, offered: bool) -> Ref {
     Ref {
         installed: Installed {
@@ -345,6 +421,41 @@ impl Test {
             self.idle().await;
             answer
         })
+    }
+    fn search(&self, text: &str) -> Result<Value, Error> {
+        let answer = self.run(self.service.clone().search((text.into(),)))?;
+        Ok(answer["found"].clone())
+    }
+    fn found(&self, text: &str) -> Vec<String> {
+        let found = self.search(text).unwrap();
+        let items = found["items"].as_array().unwrap().iter();
+        items
+            .map(|i| i["name"].as_str().unwrap().to_owned())
+            .collect()
+    }
+    fn look_at(&self, key: &str) -> Result<Value, Error> {
+        let service = self.service.clone();
+        let answer = self.run(service.look_at((key.into(), "lab".into())))?;
+        Ok(answer["offer"].clone())
+    }
+    /// Installs with what was shown and gives how it ended.
+    fn install(&self, key: &str, accepted: &[&str]) -> Value {
+        let accepted = accepted.iter().map(|a| (*a).to_owned()).collect();
+        self.run(async {
+            let service = self.service.clone();
+            let call = service.install((key.into(), "lab".into(), accepted));
+            call.await.unwrap();
+            self.idle().await;
+        });
+        self.state()["results"][0].clone()
+    }
+    fn uninstall(&self, key: &str) -> Value {
+        self.run(async {
+            let service = self.service.clone();
+            service.uninstall((key.into(),)).await.unwrap();
+            self.idle().await;
+        });
+        self.state()["results"][0].clone()
     }
     fn tick(&self) {
         self.run(self.service.tick()).unwrap();
@@ -670,7 +781,7 @@ fn updates_go_one_by_one_and_a_failure_stops_nothing() {
     assert_eq!(
         t.notices(),
         [
-            json!({"kind": "finished", "auto": false, "done": ["Two", "Add-ons"], "partial": [], "failed": ["One"], "restart": ["Two"]})
+            json!({"kind": "finished", "what": "update", "auto": false, "keys": [key("io.x.Two"), ADDONS], "done": ["Two", "Add-ons"], "partial": [], "failed": ["One"], "restart": ["Two"]})
         ]
     );
     assert!(t.notices().is_empty());
@@ -1427,4 +1538,215 @@ fn addons_of_several_sources_are_told_apart() {
         assert_eq!(t.state()["results"][0]["error"], expected, "{name}");
         assert_eq!(t.state()["results"][0]["ok"], false);
     }
+}
+
+fn listed(name: &str, description: &str) -> Listed {
+    Listed {
+        full_ref: format!("app/io.x.{name}/{ARCH}/stable"),
+        source: "lab".into(),
+        name: name.into(),
+        description: description.into(),
+        version: "3".into(),
+        size: 5,
+    }
+}
+
+/// The console of the other tests, with a source that has three more apps.
+fn shop(name: &str) -> Test {
+    let t = Test::new(name);
+    let apps = [
+        listed("Repaint", "Colours for walls"),
+        listed("Paint", "A photo editor"),
+        listed("Viewer", "Shows a photo, next to Paint"),
+    ];
+    *t.fake.shop.borrow_mut() = apps.map(|app| (Scope::System, app)).into();
+    t
+}
+
+#[test]
+fn a_search_finds_every_word_and_puts_names_first() {
+    let t = shop("search");
+    assert_eq!(t.found("paint"), ["Paint", "Repaint", "Viewer"]);
+    assert_eq!(t.found("  PHOTO  editor "), ["Paint"]);
+    assert_eq!(t.found("io.x.view"), ["Viewer"]);
+    assert!(t.found("paint nothing").is_empty());
+    for text in ["", "  ", &"x".repeat(201)] {
+        assert!(t.search(text).unwrap_err().is_refusal());
+    }
+    // read once for both installations, and again when it is old
+    assert_eq!(t.fake.read.get(), 2);
+    t.later(1);
+    t.found("paint");
+    assert_eq!(t.fake.read.get(), 4);
+    t.later(1);
+    t.tick();
+    assert!(t.service.catalog.borrow().is_none());
+}
+
+#[test]
+fn an_app_for_both_installations_is_one_result() {
+    let t = shop("places");
+    let paint = (Scope::User, listed("Paint", "A photo editor"));
+    t.fake.shop.borrow_mut().push(paint);
+    let found = t.search("editor").unwrap();
+    assert_eq!(found["items"].as_array().unwrap().len(), 1);
+    let places = &found["items"][0]["places"];
+    assert_eq!(
+        *places,
+        json!([{"key": key("io.x.Paint"), "scope": "system", "source": "lab"},
+            {"key": key("io.x.Paint").replace("system:", "user:"), "scope": "user", "source": "lab"}])
+    );
+}
+
+#[test]
+fn too_many_results_are_counted() {
+    let t = shop("many");
+    let many = (0..50).map(|n| (Scope::User, listed(&format!("Game{n}"), "")));
+    t.fake.shop.borrow_mut().extend(many);
+    let found = t.search("game").unwrap();
+    assert_eq!(found["items"].as_array().unwrap().len(), MOST_FOUND);
+    assert_eq!(found["more"], 50 - MOST_FOUND);
+}
+
+#[test]
+fn a_catalogue_that_is_not_whole_says_so_and_is_read_again() {
+    let t = shop("closed");
+    t.fake.closed.set(Some(Scope::User));
+    let found = t.search("paint").unwrap();
+    assert_eq!(found["items"].as_array().unwrap().len(), 3);
+    let problem = found["problem"].as_str().unwrap();
+    assert!(problem.contains("not searched") && problem.contains("internet connection"));
+    t.fake.closed.set(None);
+    assert_eq!(t.search("paint").unwrap()["problem"], "");
+    // nothing at all is no "nothing found"
+    let t = Test::new("empty");
+    let problem = t.search("paint").unwrap()["problem"].clone();
+    assert!(problem.as_str().unwrap().contains("no source"));
+    t.fake.missing.set(true);
+    assert_eq!(t.search("paint").unwrap_err().message(), MISSING);
+}
+
+#[test]
+fn an_app_is_installed_with_the_permissions_that_were_shown() {
+    let t = shop("install");
+    t.found("paint");
+    let paint = key("io.x.Paint");
+    *t.fake.asks.borrow_mut() = vec!["network".into(), "file access: home".into()];
+    let offer = t.look_at(&paint).unwrap();
+    assert_eq!(
+        offer["permissions"],
+        json!(["network", "file access: home"])
+    );
+    assert_eq!(offer["size"], 1_000_000);
+    assert!(!t.names("installed").contains(&"Paint".into())); // only looked
+    // it wants more than it did a moment ago
+    for shown in [&["network"][..], &[]] {
+        let done = t.install(&paint, shown);
+        assert_eq!(done["ok"], false);
+        assert!(done["error"].as_str().unwrap().contains("more permissions"));
+    }
+    t.notices();
+    let done = t.install(&paint, &["network", "file access: home"]);
+    assert_eq!(
+        (&done["ok"], &done["kind"], &done["name"]),
+        (&json!(true), &json!("install"), &json!("Paint"))
+    );
+    assert!(t.names("installed").contains(&"Paint".into()));
+    let notices = t.notices();
+    assert_eq!(notices[0]["what"], "install");
+    assert_eq!(notices[0]["keys"], json!([paint]));
+    // and not once more
+    assert!(
+        t.look_at(&paint)
+            .unwrap_err()
+            .message()
+            .contains("already installed")
+    );
+    let mut t = t;
+    t.restart();
+    assert!(t.names("installed").contains(&"Paint".into()));
+}
+
+#[test]
+fn an_installation_that_is_not_plain_is_refused() {
+    let t = shop("odd-install");
+    let paint = key("io.x.Paint");
+    *t.fake.extra.borrow_mut() = Some(step(Op::Remove, "io.x.One"));
+    assert!(t.look_at(&paint).unwrap_err().is_refusal());
+    assert_eq!(t.install(&paint, &[])["ok"], false);
+    // a part that does not come is no failure of the app
+    *t.fake.extra.borrow_mut() = Some(step(Op::Install, "io.x.Codecs"));
+    let done = t.install(&paint, &[]);
+    assert_eq!(
+        (&done["ok"], &done["partial"]),
+        (&json!(false), &json!(true))
+    );
+    // no such app, source or place
+    *t.fake.extra.borrow_mut() = None;
+    for (key, source) in [
+        (key("io.x.Viewer"), "other"),
+        (key("io.x.Viewer"), "--from"),
+        ("system:runtime/io.x.Viewer/x86_64/stable".into(), "lab"),
+        ("io.x.Viewer".into(), "lab"),
+    ] {
+        let call = t.service.clone().look_at((key, source.into()));
+        assert!(t.run(call).unwrap_err().message().contains("not offered"));
+    }
+    *t.fake.stuck.borrow_mut() = "error: No space left on device".into();
+    let done = t.install(&key("io.x.Viewer"), &[]);
+    assert!(done["error"].as_str().unwrap().contains("free space"));
+}
+
+#[test]
+fn an_app_is_removed_only_while_it_is_closed() {
+    let t = Test::new("uninstall");
+    t.check();
+    let one = key("io.x.One");
+    t.fake.running.borrow_mut().insert("io.x.One".into());
+    let done = t.uninstall(&one);
+    assert!(done["error"].as_str().unwrap().contains("Close it"));
+    assert!(t.names("installed").contains(&"One".into()));
+    t.fake.running.borrow_mut().clear();
+    t.notices();
+    let done = t.uninstall(&one);
+    assert_eq!(
+        (&done["ok"], &done["kind"]),
+        (&json!(true), &json!("uninstall"))
+    );
+    // its update is gone with it, the others stay
+    assert_eq!(t.names("apps"), ["Two"]);
+    assert!(!t.names("installed").contains(&"One".into()));
+    assert_eq!(t.notices()[0]["keys"], json!([one]));
+    let call = t.service.clone().uninstall((one,));
+    assert!(t.run(call).unwrap_err().message().contains("not installed"));
+}
+
+#[test]
+fn a_removal_takes_nothing_but_what_goes_with_the_app() {
+    let t = Test::new("odd-uninstall");
+    t.check();
+    *t.fake.extra.borrow_mut() = Some(step(Op::Install, "io.x.New"));
+    assert_eq!(t.uninstall(&key("io.x.One"))["ok"], false);
+    assert!(t.names("installed").contains(&"One".into()));
+    *t.fake.extra.borrow_mut() = Some(step(Op::Remove, "io.x.One.Locale"));
+    assert_eq!(t.uninstall(&key("io.x.One"))["ok"], true);
+}
+
+#[test]
+fn an_app_removed_elsewhere_leaves_the_list() {
+    let t = Test::new("elsewhere");
+    t.check();
+    t.fake
+        .refs
+        .borrow_mut()
+        .retain(|(_, r)| r.installed.id != "io.x.One");
+    let done = t.uninstall(&key("io.x.One"));
+    assert!(
+        done["error"]
+            .as_str()
+            .unwrap()
+            .contains("not installed any more")
+    );
+    assert!(!t.names("installed").contains(&"One".into()));
+    assert_eq!(t.names("apps"), ["Two"]);
 }

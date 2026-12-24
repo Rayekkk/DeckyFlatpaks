@@ -2,7 +2,7 @@
 
 All notable changes to Decky Flatpaks, newest first.
 
-## [0.1.0] - Unreleased
+## [1.0.0] - Unreleased
 
 ### ✨ Added
 
@@ -19,6 +19,9 @@ All notable changes to Decky Flatpaks, newest first.
 
 **Apps**
 
+- Search the console's Flatpak sources and install an app, after a look at what it may use.
+- Uninstall an app. Its settings and saved data stay.
+- Add an app to the Steam library, so that Gaming Mode can start it.
 - Skip the apps you do not want to update.
 
 **Add-ons**

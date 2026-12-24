@@ -38,6 +38,18 @@ pub struct Offer {
     pub commit: String,
 }
 
+/// An app a source has.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Listed {
+    pub full_ref: String,
+    pub source: String,
+    pub name: String,
+    pub description: String,
+    pub version: String,
+    /// Of the app alone, without a runtime it may need.
+    pub size: u64,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
     Install,
@@ -60,7 +72,7 @@ pub struct Step {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Plan {
     pub steps: Vec<Step>,
-    /// App id: what it asks for that the installed version did not have.
+    /// App id: what it asks for that the installed version did not have; of a new app everything.
     pub permissions: BTreeMap<String, Vec<String>>,
     /// (App id, id of a runtime it needs and that is not installed yet).
     pub needs: Vec<(String, String)>,
@@ -213,6 +225,34 @@ pub fn parse_sources(output: &[u8]) -> Result<BTreeSet<String>, Error> {
     Ok(working)
 }
 
+/// A source's name that Flatpak cannot take for a file, an address or an option.
+pub fn is_source(name: &str) -> bool {
+    !name.is_empty() && !name.starts_with('-') && !name.contains(['/', ':'])
+}
+
+/// `remote-ls --app --json`.
+pub fn parse_catalog(output: &[u8]) -> Result<Vec<Listed>, Error> {
+    let entry = |entry: Value| {
+        let full_ref = entry["ref"].as_str()?;
+        let (Some(true), id, ..) = parse_ref(full_ref)? else {
+            return None;
+        };
+        let (name, source) = (text(&entry, "name"), text(&entry, "origin"));
+        is_source(&source).then(|| Listed {
+            full_ref: full_ref.to_owned(),
+            source,
+            name: if name.is_empty() { id } else { name },
+            description: text(&entry, "description"),
+            version: text(&entry, "version"),
+            size: parse_size(&text(&entry, "download_size")),
+        })
+    };
+    Ok(parse_entries(output)?
+        .into_iter()
+        .filter_map(entry)
+        .collect())
+}
+
 /// `remote-ls --updates --all --json`.
 pub fn parse_offers(output: &[u8]) -> Result<Vec<Offer>, Error> {
     let entry = |entry: Value| {
@@ -287,8 +327,8 @@ pub fn parse_plan(text: &str) -> Plan {
                 _ => plan.garbled = true,
             }
         } else if let Some(id) = line
-            .strip_prefix("New ")
-            .and_then(|rest| rest.strip_suffix(" permissions:"))
+            .strip_suffix(" permissions:")
+            .map(|id| id.strip_prefix("New ").unwrap_or(id)) // without it: all of an app that is installed now
             .filter(|id| plain(id))
         {
             if let Some((id, block)) = asking.replace((id, vec![])) {

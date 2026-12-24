@@ -18,7 +18,9 @@ use dk::{Error, Value, json};
 use serde::Serialize;
 
 use crate::console::{Console, Look, NO_FLATPAK, Outcome, Scope, Watcher};
-use crate::parse::{Installed, Op, Plan, Progress, explain, parse_unchecked};
+use crate::parse::{
+    GARBLED, Installed, Listed, Op, Plan, Progress, explain, is_source, parse_unchecked,
+};
 use crate::state::{
     Checked, Found, Known, Settings, app_key, assemble, installed_for, merge, parse_key,
     unreachable,
@@ -31,6 +33,8 @@ const TICK: Duration = Duration::from_secs(300);
 const HOUR: i64 = 3600;
 /// Opening the panel checks again when the last check is older.
 const FRESH: i64 = 600;
+/// More results of a search than this are only counted.
+const MOST_FOUND: usize = 40;
 
 const REPOSITORY: &str = "Rayekkk/DeckyFlatpaks";
 /// The folder inside the release ZIP, and the start of its name.
@@ -47,6 +51,10 @@ pub enum Kind {
     Update,
     Unused,
     Remove,
+    /// What an app that may be installed asks for.
+    Look,
+    Install,
+    Uninstall,
 }
 
 /// What runs now.
@@ -65,10 +73,12 @@ pub struct Job {
 /// How an item of the last run ended.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Done {
+    /// `Update`, `Install` or `Uninstall`.
+    pub kind: Kind,
     pub key: String,
     pub name: String,
     pub ok: bool,
-    /// Not `ok` only because of an add-on: the app itself is updated.
+    /// Not `ok` only because of an add-on: the app itself is updated or installed.
     pub partial: bool,
     pub error: String,
     /// The app ran meanwhile: the new version starts with it the next time.
@@ -85,6 +95,14 @@ pub struct Unused {
     pub size: u64,
 }
 
+/// The apps that can be installed, read for a search and kept for the next ones.
+struct Catalog {
+    at: i64,
+    apps: Vec<(Scope, Listed)>,
+    /// Why a part of it is missing.
+    problem: String,
+}
+
 pub struct Service<C> {
     console: C,
     settings: RefCell<Settings>,
@@ -92,6 +110,7 @@ pub struct Service<C> {
     job: RefCell<Option<Job>>,
     results: RefCell<Vec<Done>>,
     unused: RefCell<Option<Vec<Unused>>>,
+    catalog: RefCell<Option<Catalog>>,
     /// For the panel's side, which may not be loaded yet.
     notices: RefCell<Vec<Value>>,
     /// Updates that ended either way or were stopped: not started by the plugin again before its next
@@ -127,6 +146,8 @@ struct Consent<'a> {
     name: &'a str,
     /// The permissions the user agreed to; none when they were not asked.
     accepted: &'a [String],
+    /// The app is not installed yet, so its permissions were shown in any case.
+    new: bool,
     refused: Option<String>,
     sizes: Vec<u64>,
     percent: u8,
@@ -138,9 +159,11 @@ impl Watcher for Consent<'_> {
         let wanted: Vec<&String> = plan.permissions.values().flatten().collect();
         self.refused = if let Some(new) = plan.replaced.get(self.id) {
             Some(format!("{} is replaced by {new}.", self.name))
+        } else if self.new && !installs(plan, self.id) {
+            Some(explain(GARBLED))
         } else if wanted.iter().all(|w| self.accepted.contains(w)) {
             None
-        } else if self.accepted.is_empty() {
+        } else if self.accepted.is_empty() && !self.new {
             Some("It asks for new permissions. Update it on its own page.".into())
         } else {
             Some(
@@ -179,6 +202,24 @@ fn overall(sizes: &[u64], progress: Progress) -> u8 {
         (100 * before + now, whole)
     };
     u8::try_from(done / whole).unwrap_or(100).min(100)
+}
+
+/// Whether the plan installs the app, and removes nothing.
+fn installs(plan: &Plan, id: &str) -> bool {
+    let mut steps = plan.steps.iter();
+    steps.any(|s| s.id == id && s.op == Op::Install)
+        && !plan.steps.iter().any(|s| s.op == Op::Remove)
+}
+
+/// Agrees to remove one app, with the parts Flatpak says go with it.
+struct Removal<'a> {
+    id: &'a str,
+}
+
+impl Watcher for Removal<'_> {
+    fn agree(&mut self, plan: &Plan) -> bool {
+        plan.steps.iter().any(|s| s.id == self.id) && plan.steps.iter().all(|s| s.op == Op::Remove)
+    }
 }
 
 /// Agrees to remove exactly what the user saw.
@@ -227,6 +268,7 @@ impl<C: Console + 'static> Service<C> {
             job: RefCell::default(),
             results: RefCell::default(),
             unused: RefCell::default(),
+            catalog: RefCell::default(),
             notices: RefCell::default(),
             tried: RefCell::default(),
             fresh: Cell::new(false),
@@ -355,13 +397,14 @@ impl<C: Console + 'static> Service<C> {
         let mut installed: BTreeMap<&str, Value> = BTreeMap::new();
         for (key, name) in &settings.skipped {
             let known = json!({"key": key, "name": name, "both": false, "skipped": true, "installed": false,
+                "version": "", "size": 0,
                 "scope": parse_key(key).map(|(scope, _)| scope)});
             installed.insert(key, known);
         }
         for (scope, found) in &all {
             for app in &found.installed {
                 let known = json!({"key": app.key, "name": app.name, "scope": scope, "both": twice(&app.id),
-                    "skipped": skipped(&app.key), "installed": true});
+                    "skipped": skipped(&app.key), "installed": true, "version": app.version, "size": app.size});
                 installed.insert(&app.key, known);
             }
         }
@@ -555,9 +598,7 @@ impl<C: Console + 'static> Service<C> {
             sources.sort_unstable();
             sources.dedup();
             // a name that Flatpak could take for a file or an option is not asked for
-            let asked = |s: &&str| {
-                working.contains(*s) && !silent.contains_key(s) && !s.contains(['/', ':'])
-            };
+            let asked = |s: &&str| working.contains(*s) && !silent.contains_key(s) && is_source(s);
             for source in sources.into_iter().filter(asked) {
                 match self.console.offers(scope, source).await {
                     Ok(more) => offers.extend(more),
@@ -742,6 +783,7 @@ impl<C: Console + 'static> Service<C> {
             let seen = accepted.get(key).map_or(&[][..], Vec::as_slice);
             let done = match self.update_one(key, &name, seen).await {
                 Ok((restart, Some(error))) => Done {
+                    kind: Kind::Update,
                     key: key.clone(),
                     name,
                     ok: false,
@@ -752,6 +794,7 @@ impl<C: Console + 'static> Service<C> {
                 Ok((restart, None)) => {
                     self.forget(key);
                     Done {
+                        kind: Kind::Update,
                         key: key.clone(),
                         name,
                         ok: true,
@@ -764,6 +807,7 @@ impl<C: Console + 'static> Service<C> {
                     warn!("update of {key}: {}", first_line(&e));
                     let error = words(&e);
                     Done {
+                        kind: Kind::Update,
                         key: key.clone(),
                         name,
                         ok: false,
@@ -838,6 +882,7 @@ impl<C: Console + 'static> Service<C> {
             id: app.map_or("", |(_, full_ref)| id_of(full_ref)),
             name,
             accepted,
+            new: false,
             refused: None,
             sizes: vec![],
             percent: 0,
@@ -955,6 +1000,11 @@ impl<C: Console + 'static> Service<C> {
         }
         self.change_job(|job| job.kind = Kind::Check);
         self.check_all().await;
+        self.tell_results(Kind::Update, auto);
+    }
+
+    /// How the last run ended, for a user who does not see it.
+    fn tell_results(&self, kind: Kind, auto: bool) {
         let results = self.results.borrow();
         let names = |wanted: &dyn Fn(&&Done) -> bool| -> Vec<&str> {
             results
@@ -963,11 +1013,13 @@ impl<C: Console + 'static> Service<C> {
                 .map(|done| done.name.as_str())
                 .collect()
         };
-        let notice = json!({"kind": "finished", "auto": auto, "done": names(&|d| d.ok),
+        let done = results.iter().filter(|done| done.ok);
+        let keys: Vec<&String> = done.map(|done| &done.key).collect();
+        let notice = json!({"kind": "finished", "what": kind, "auto": auto, "keys": keys, "done": names(&|d| d.ok),
             "partial": names(&|d| d.partial), "failed": names(&|d| !d.ok && !d.partial), "restart": names(&|d| d.restart)});
         info!(
-            "updated {}, in part {}, failed {}",
-            notice["done"], notice["partial"], notice["failed"]
+            "{}: done {}, in part {}, failed {}",
+            notice["what"], notice["done"], notice["partial"], notice["failed"]
         );
         drop(results);
         if !auto || self.settings.borrow().notify {
@@ -980,6 +1032,232 @@ impl<C: Console + 'static> Service<C> {
         notices.retain(|old| old["kind"] != notice["kind"]);
         notices.push(notice);
         emit("notice", vec![]);
+    }
+
+    // ---- installing and removing apps ----
+
+    /// Reads the catalogue unless it was read a moment ago.
+    async fn read_catalog(&self) -> Result<(), Error> {
+        let old = |catalog: &Catalog| self.passed(catalog.at, FRESH) || !catalog.problem.is_empty();
+        if self.catalog.borrow().as_ref().is_some_and(|c| !old(c)) {
+            return Ok(());
+        }
+        if self.lacks_flatpak() {
+            return Err(Error::refusal(MISSING));
+        }
+        let mut apps = vec![];
+        let mut failed = vec![];
+        for scope in Scope::ALL {
+            if !self.console.exists(scope) {
+                continue;
+            }
+            match self.console.catalog(scope).await {
+                Ok(listed) => apps.extend(listed.into_iter().map(|app| (scope, app))),
+                Err(e) => failed.push(told(e)),
+            }
+        }
+        let problem = match failed.pop() {
+            Some(e) if apps.is_empty() => return Err(e),
+            Some(e) => format!("Some sources were not searched. {}", e.message()),
+            None if apps.is_empty() => "Flatpak has no source with apps on this console.".into(),
+            None => String::new(),
+        };
+        let at = self.console.now();
+        *self.catalog.borrow_mut() = Some(Catalog { at, apps, problem });
+        Ok(())
+    }
+
+    /// The apps that have every word of `text`, those named so first.
+    fn matches(&self, text: &str) -> Value {
+        let catalog = self.catalog.borrow();
+        let (apps, problem) = catalog
+            .as_ref()
+            .map_or((&[][..], ""), |c| (c.apps.as_slice(), c.problem.as_str()));
+        let text = text.to_lowercase();
+        let words: Vec<&str> = text.split_whitespace().collect();
+        let whole = words.join(" ");
+        // the same app of another source or for the other installation is one result with one more place
+        let mut found: BTreeMap<&str, (usize, String, &Listed, Vec<Value>)> = BTreeMap::new();
+        for (scope, app) in apps {
+            let name = app.name.to_lowercase();
+            let description = app.description.to_lowercase();
+            let id = id_of(&app.full_ref).to_lowercase();
+            let has = |word: &&str| {
+                name.contains(*word) || id.contains(*word) || description.contains(*word)
+            };
+            if !words.iter().all(has) {
+                continue;
+            }
+            let rank = [
+                name == whole,
+                name.starts_with(&whole),
+                words.iter().all(|word| name.contains(word)),
+            ];
+            let rank = rank.iter().position(|fits| *fits).unwrap_or(rank.len());
+            let place = json!({"key": app_key(*scope, &app.full_ref), "scope": scope, "source": app.source});
+            found
+                .entry(&app.full_ref)
+                .or_insert_with(|| (rank, name, app, vec![]))
+                .3
+                .push(place);
+        }
+        let mut found: Vec<_> = found.into_values().collect();
+        found.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+        let items = found.iter().take(MOST_FOUND).map(|(_, _, app, places)| {
+            json!({"ref": app.full_ref, "name": app.name, "description": app.description,
+                "version": app.version, "size": app.size, "places": places})
+        });
+        json!({"items": items.collect::<Vec<_>>(), "more": found.len().saturating_sub(MOST_FOUND), "problem": problem})
+    }
+
+    /// The parts of an app's key, once it is sure that it can be installed from `source`.
+    async fn installable<'a>(
+        &self,
+        key: &'a str,
+        source: &str,
+    ) -> Result<(Scope, &'a str, Vec<Installed>), Error> {
+        let gone = || Error::refusal("This app is not offered any more. Search again.");
+        let (scope, full_ref) = parse_key(key).ok_or_else(gone)?;
+        if !is_source(source) || !self.console.sources(scope).await?.contains(source) {
+            return Err(gone());
+        }
+        let installed = self.console.list(scope).await?;
+        if installed.iter().any(|i| i.full_ref() == full_ref) {
+            self.take_over(scope, &installed);
+            return Err(Error::refusal("It is already installed."));
+        }
+        Ok((scope, full_ref, installed))
+    }
+
+    fn take_over(&self, scope: Scope, installed: &[Installed]) {
+        let mut checked = self.checked.borrow_mut();
+        checked.found_mut(scope).take_over(scope, installed);
+        drop(checked);
+        self.save_check();
+    }
+
+    /// What installing would download and allow.
+    async fn offer(&self, key: &str, source: &str) -> Result<Value, Error> {
+        let (scope, full_ref, _) = self.installable(key, source).await?;
+        let outcome = self
+            .console
+            .install(scope, source, full_ref, &mut Look)
+            .await?;
+        if !outcome.understood {
+            return Err(Error::other(outcome.errors));
+        }
+        let (plan, id) = (outcome.plan, id_of(full_ref));
+        if let Some(new) = plan.replaced.get(id) {
+            return Err(Error::refusal(format!("It is replaced by {new}.")));
+        }
+        if !installs(&plan, id) {
+            return Err(Error::refusal(explain(GARBLED)));
+        }
+        let permissions: Vec<&String> = plan.permissions.values().flatten().collect();
+        let size = plan.steps.iter().map(|step| step.size);
+        Ok(
+            json!({"key": key, "source": source, "permissions": permissions,
+            "size": size.fold(0, u64::saturating_add)}),
+        )
+    }
+
+    /// Installs one app and looks whether it is there. The answer: what to say when not all of its add-ons are.
+    async fn install_one(
+        &self,
+        key: &str,
+        source: &str,
+        name: &str,
+        accepted: &[String],
+    ) -> Result<Option<String>, Error> {
+        let (scope, full_ref, before) = self.installable(key, source).await?;
+        let report = |percent| self.change_job(|job| job.percent = Some(percent));
+        let mut consent = Consent {
+            id: id_of(full_ref),
+            name,
+            accepted,
+            new: true,
+            refused: None,
+            sizes: vec![],
+            percent: 0,
+            report: &report,
+        };
+        let outcome = self
+            .console
+            .install(scope, source, full_ref, &mut consent)
+            .await?;
+        if let Some(why) = consent.refused {
+            return Err(Error::refusal(why));
+        }
+        let after = self.console.list(scope).await?;
+        self.take_over(scope, &after);
+        if !after.iter().any(|i| i.full_ref() == full_ref) {
+            return Err(Error::other(outcome.errors));
+        }
+        let left = unfinished(&outcome.plan, &before, &after, outcome.finished);
+        Ok((!left.is_empty()).then(|| {
+            info!("not in place with {key}: {}", left.join(", "));
+            let why = explain(&outcome.errors);
+            format!("It is installed, but not all of its add-ons are. {why}")
+        }))
+    }
+
+    async fn uninstall_one(&self, key: &str) -> Result<Option<String>, Error> {
+        let gone = || Error::refusal("It is not installed any more.");
+        let (scope, full_ref) = parse_key(key).ok_or_else(gone)?;
+        let before = self.console.list(scope).await?;
+        if !before.iter().any(|i| i.full_ref() == full_ref) {
+            self.take_over(scope, &before);
+            return Err(gone());
+        }
+        // Flatpak would take it away from under a running app without a word
+        if self.console.running().await?.contains(id_of(full_ref)) {
+            return Err(Error::refusal("It is open. Close it and try again."));
+        }
+        let mut removal = Removal {
+            id: id_of(full_ref),
+        };
+        let outcome = self
+            .console
+            .uninstall(scope, full_ref, &mut removal)
+            .await?;
+        let after = self.console.list(scope).await?;
+        self.take_over(scope, &after);
+        match after.iter().any(|i| i.full_ref() == full_ref) {
+            true => Err(Error::other(outcome.errors)),
+            false => Ok(None),
+        }
+    }
+
+    /// Runs `work` for one app and keeps how it ended, as an update does.
+    async fn run_one(
+        &self,
+        kind: Kind,
+        key: String,
+        name: String,
+        work: impl Future<Output = Result<Option<String>, Error>>,
+    ) {
+        self.results.borrow_mut().clear();
+        self.change_job(|job| {
+            job.key.clone_from(&key);
+            job.name.clone_from(&name);
+            (job.index, job.total) = (1, 1);
+        });
+        let ended = work.await;
+        if let Err(e) = &ended {
+            warn!("{} of {key}: {}", json!(kind), first_line(e));
+        }
+        let partial = matches!(ended, Ok(Some(_)));
+        let done = Done {
+            kind,
+            key,
+            name,
+            ok: matches!(ended, Ok(None)),
+            partial,
+            error: ended.map_or_else(|e| words(&e), Option::unwrap_or_default),
+            restart: false,
+        };
+        self.results.borrow_mut().push(done);
+        self.tell_results(kind, false);
     }
 
     // ---- in the background ----
@@ -1025,6 +1303,10 @@ impl<C: Console + 'static> Service<C> {
     }
 
     async fn tick(&self) -> Result<(), Error> {
+        let kept = self.catalog.borrow().as_ref().map(|catalog| catalog.at);
+        if kept.is_some_and(|at| self.passed(at, FRESH)) {
+            self.catalog.take();
+        }
         let (interval, auto) = {
             let settings = self.settings.borrow();
             (settings.interval, settings.auto && settings.interval > 0)
@@ -1259,6 +1541,68 @@ impl<C: Console + 'static> Service<C> {
                 settings.skipped.remove(&key);
             }
             Ok(())
+        })
+    }
+
+    /// The apps that can be installed and fit `text`.
+    pub async fn search(self: Rc<Self>, (text,): (String,)) -> Result<Value, Error> {
+        if text.trim().is_empty() || text.len() > 200 {
+            return Err(Error::refusal("Type a name or a few words."));
+        }
+        self.read_catalog().await?;
+        let mut answer = self.answer()?;
+        answer["found"] = self.matches(&text);
+        Ok(answer)
+    }
+
+    /// `key`: the app and the installation it would go to.
+    pub async fn look_at(self: Rc<Self>, (key, source): (String, String)) -> Result<Value, Error> {
+        let offer = {
+            let _running = self.begin(Kind::Look)?;
+            self.offer(&key, &source).await.map_err(told)?
+        };
+        let mut answer = self.answer()?;
+        answer["offer"] = offer;
+        Ok(answer)
+    }
+
+    /// `accepted`: the permissions that were on the screen.
+    pub async fn install(
+        self: Rc<Self>,
+        (key, source, accepted): (String, String, Vec<String>),
+    ) -> Result<Value, Error> {
+        let name = {
+            let catalog = self.catalog.borrow();
+            let mut apps = catalog.iter().flat_map(|catalog| &catalog.apps);
+            let app = apps.find(|(scope, app)| app_key(*scope, &app.full_ref) == key);
+            app.map(|(_, app)| app.name.clone())
+        };
+        let id = parse_key(&key).map_or("", |(_, full_ref)| id_of(full_ref));
+        let name = name.unwrap_or_else(|| id.to_owned());
+        self.clone().spawn(Kind::Install, move |me| async move {
+            let work = me.install_one(&key, &source, &name, &accepted);
+            me.run_one(Kind::Install, key.clone(), name.clone(), work)
+                .await;
+        })
+    }
+
+    pub async fn uninstall(self: Rc<Self>, (key,): (String,)) -> Result<Value, Error> {
+        let name = {
+            let checked = self.checked.borrow();
+            let mut known = Scope::ALL.into_iter().flat_map(|scope| {
+                checked
+                    .found(scope)
+                    .installed
+                    .iter()
+                    .map(move |i| (scope, i))
+            });
+            let app = known.find(|(_, app)| app.key == key);
+            app.map(|(scope, app)| name_in(&app.name, scope, twice(&checked, &app.id)))
+        };
+        let name = name.ok_or_else(|| Error::refusal("It is not installed any more."))?;
+        self.clone().spawn(Kind::Uninstall, move |me| async move {
+            let work = me.uninstall_one(&key);
+            me.run_one(Kind::Uninstall, key.clone(), name, work).await;
         })
     }
 

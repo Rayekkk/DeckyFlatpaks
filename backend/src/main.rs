@@ -78,6 +78,34 @@ fn plugin<C: Console + 'static>(service: Rc<Service<C>>, ready: Ready) -> Plugin
         )
         .rpc(
             &rpc,
+            "search",
+            &["text"],
+            &[],
+            on(&service, Service::search),
+        )
+        .rpc(
+            &rpc,
+            "look_at",
+            &["key", "source"],
+            &[],
+            on(&service, Service::look_at),
+        )
+        .rpc(
+            &rpc,
+            "install",
+            &["key", "source", "accepted"],
+            &[],
+            on(&service, Service::install),
+        )
+        .rpc(
+            &rpc,
+            "uninstall",
+            &["key"],
+            &[],
+            on(&service, Service::uninstall),
+        )
+        .rpc(
+            &rpc,
             "find_unused",
             &[],
             &[],

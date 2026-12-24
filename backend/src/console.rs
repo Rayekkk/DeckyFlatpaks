@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use dk::Error;
 
-use crate::parse::{Installed, Offer, Plan, Progress};
+use crate::parse::{Installed, Listed, Offer, Plan, Progress};
 
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
@@ -82,6 +82,8 @@ pub trait Console {
     async fn sources(&self, scope: Scope) -> Result<BTreeSet<String>, Error>;
     /// The updates `remote` has, also those Flatpak was told to hold back. Without a version where it is not known.
     async fn offers(&self, scope: Scope, remote: &str) -> Result<Vec<Offer>, Error>;
+    /// Every app the sources have for this console.
+    async fn catalog(&self, scope: Scope) -> Result<Vec<Listed>, Error>;
     async fn has_masks(&self, scope: Scope) -> Result<bool, Error>;
     /// The ids of the running apps, of both installations.
     async fn running(&self) -> Result<BTreeSet<String>, Error>;
@@ -90,6 +92,21 @@ pub trait Console {
         &self,
         scope: Scope,
         refs: &[String],
+        watcher: &mut dyn Watcher,
+    ) -> Result<Outcome, Error>;
+    /// Installs an app of `source` once `watcher` agrees.
+    async fn install(
+        &self,
+        scope: Scope,
+        source: &str,
+        full_ref: &str,
+        watcher: &mut dyn Watcher,
+    ) -> Result<Outcome, Error>;
+    /// Removes an app once `watcher` agrees. Flatpak does it also while the app runs, and leaves the app's data.
+    async fn uninstall(
+        &self,
+        scope: Scope,
+        full_ref: &str,
         watcher: &mut dyn Watcher,
     ) -> Result<Outcome, Error>;
     /// Removes the add-ons nothing uses once `watcher` agrees.
@@ -204,9 +221,9 @@ mod run {
 
     use super::{Console, NO_FLATPAK, Outcome, Scope, System, Watcher, game_in, online_in};
     use crate::parse::{
-        GARBLED, Installed, Offer, Prompt, clean, has_foreign_words, parse_list, parse_masks,
-        parse_offers, parse_plan, parse_progress, parse_prompt, parse_running, parse_sources,
-        says_nothing_to_do,
+        GARBLED, Installed, Listed, Offer, Prompt, clean, has_foreign_words, parse_catalog,
+        parse_list, parse_masks, parse_offers, parse_plan, parse_progress, parse_prompt,
+        parse_running, parse_sources, says_nothing_to_do,
     };
 
     /// Longest wait for an answer that needs no or little network.
@@ -616,6 +633,13 @@ mod run {
             Ok(offers)
         }
 
+        async fn catalog(&self, scope: Scope) -> Result<Vec<Listed>, Error> {
+            let place = format!("--{}", scope.as_str());
+            let columns = "--columns=ref,origin,name,description,version,download-size";
+            let args = ["remote-ls", &place, "--app", "--json", columns];
+            parse_catalog(&self.read(scope, &args).await?)
+        }
+
         async fn has_masks(&self, scope: Scope) -> Result<bool, Error> {
             let place = format!("--{}", scope.as_str());
             let output = self.read(scope, &["mask", &place]).await?;
@@ -645,6 +669,31 @@ mod run {
             ];
             args.extend_from_slice(refs);
             self.transaction(scope, &args, watcher).await
+        }
+
+        async fn install(
+            &self,
+            scope: Scope,
+            source: &str,
+            full_ref: &str,
+            watcher: &mut dyn Watcher,
+        ) -> Result<Outcome, Error> {
+            let place = format!("--{}", scope.as_str());
+            let args = ["install", &place, "--", source, full_ref];
+            self.transaction(scope, &args.map(str::to_owned), watcher)
+                .await
+        }
+
+        async fn uninstall(
+            &self,
+            scope: Scope,
+            full_ref: &str,
+            watcher: &mut dyn Watcher,
+        ) -> Result<Outcome, Error> {
+            let place = format!("--{}", scope.as_str());
+            let args = ["uninstall", &place, "--", full_ref];
+            self.transaction(scope, &args.map(str::to_owned), watcher)
+                .await
         }
 
         async fn remove_unused(
@@ -686,6 +735,9 @@ impl Console for System {
     async fn offers(&self, _scope: Scope, _remote: &str) -> Result<Vec<Offer>, Error> {
         Err(self.elsewhere())
     }
+    async fn catalog(&self, _scope: Scope) -> Result<Vec<Listed>, Error> {
+        Err(self.elsewhere())
+    }
     async fn has_masks(&self, _scope: Scope) -> Result<bool, Error> {
         Err(self.elsewhere())
     }
@@ -696,6 +748,23 @@ impl Console for System {
         &self,
         _scope: Scope,
         _refs: &[String],
+        _watcher: &mut dyn Watcher,
+    ) -> Result<Outcome, Error> {
+        Err(self.elsewhere())
+    }
+    async fn install(
+        &self,
+        _scope: Scope,
+        _source: &str,
+        _full_ref: &str,
+        _watcher: &mut dyn Watcher,
+    ) -> Result<Outcome, Error> {
+        Err(self.elsewhere())
+    }
+    async fn uninstall(
+        &self,
+        _scope: Scope,
+        _full_ref: &str,
         _watcher: &mut dyn Watcher,
     ) -> Result<Outcome, Error> {
         Err(self.elsewhere())

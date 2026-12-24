@@ -10,17 +10,17 @@ const base = { version: '0.1.0', home: '/home/deck', settings: { interval: 24, n
   installed: [], held_addons: [], unreachable: [], problems: [], error: '', checked_at: NOW - 300, tried_at: NOW - 300, now: NOW, job: null, results: [], unused: null };
 const app = (name, over = {}) => ({ key: `system:app/io.x.${name}/x86_64/stable`, scope: 'system', both: false,
   name, version: '1.0', new_version: '1.1', size: 5_000_000, permissions: [], replaced: '', held: false, skipped: false, ...over });
-const known = (name, over = {}) => ({ key: app(name).key, name, scope: 'system', both: false, skipped: false, installed: true, ...over });
+const known = (name, over = {}) => ({ key: app(name).key, name, scope: 'system', both: false, skipped: false, installed: true, version: '1.0', size: 9_000_000, ...over });
 const addons = { key: 'system:addons', scope: 'system', items: [
   { ref: 'runtime/io.x.Mesa/x86_64/1', name: 'Mesa', version: '26.1', new_version: '', size: 200_000_000 }] };
 const job = (over = {}) => ({ kind: 'update', key: app('One').key, name: 'One', index: 1, total: 3, percent: 40, stopping: false, ...over });
 const ok = (over = {}, more = {}) => ({ ok: true, state: { ...base, ...over }, ...more });
 
 /** The started plugin with its panel open; `state` answers every call, and a test may change it. */
-async function open(state = {}, responses = {}) {
+async function open(state = {}, responses = {}, globals = {}) {
   const answers = { state };
-  const names = ['get_state', 'check', 'update', 'stop_queue', 'set_option', 'set_skipped', 'find_unused'];
-  const h = harness({ keep: ['Content'], ui: { showModal: node => { h.modal = node; return { Close() {} }; } }, responses: {
+  const names = ['get_state', 'check', 'update', 'stop_queue', 'set_option', 'set_skipped', 'find_unused', 'install', 'uninstall'];
+  const h = harness({ globals, keep: ['Content'], ui: { showModal: node => { h.modal = node; return { Close() {} }; } }, responses: {
     ...Object.fromEntries(names.map(name => [name, () => ok(answers.state)])),
     remove_unused: () => ok(answers.state, { removed: 1, freed: 7_000_000 }), take_notices: { ok: true, state: [] },
     updates_check: { ok: true, status: 'current' }, ...responses } });
@@ -45,7 +45,14 @@ async function open(state = {}, responses = {}) {
     row.props.onActivate();
     return panel();
   };
-  return { h, plugin, answers, panel, sent, press, enter, text: () => JSON.stringify(panel()) };
+  /** Shows what the backend says now. */
+  const now = async state => {
+    answers.state = state;
+    h.emit('changed');
+    await settle();
+    return JSON.stringify(panel());
+  };
+  return { h, plugin, answers, now, panel, sent, press, enter, text: () => JSON.stringify(panel()) };
 }
 
 test('opening the panel reads the state and asks for a check only when the last one is old', async () => {
@@ -133,8 +140,8 @@ test('a running update shows its progress and can stop after the item', async ()
   assert.equal(bar().props.nProgress, 80);
   await p.press('Stop after this one');
   assert.equal(p.sent('stop_queue').length, 1);
-  p.answers.state = { results: [{ key: app('One').key, name: 'One', ok: true, partial: false, error: '', restart: true },
-    { key: app('Two').key, name: 'Two', ok: false, partial: false, error: 'There is not enough free space.', restart: false }] };
+  p.answers.state = { results: [{ kind: 'update', key: app('One').key, name: 'One', ok: true, partial: false, error: '', restart: true },
+    { kind: 'update', key: app('Two').key, name: 'Two', ok: false, partial: false, error: 'There is not enough free space.', restart: false }] };
   p.h.emit('changed');
   await settle();
   const text = p.text();
@@ -182,7 +189,7 @@ test('unused add-ons are looked for, listed and removed after a question', async
 
 test('a notice becomes one toast, also with the panel closed, and none for what is on the screen', async () => {
   const notice = { kind: 'available', apps: ['One', 'Two', 'Three', 'Four'], addons: 1 };
-  const finished = { kind: 'finished', auto: true, done: ['One'], partial: [], failed: [], restart: [] };
+  const finished = { kind: 'finished', what: 'update', keys: [], auto: true, done: ['One'], partial: [], failed: [], restart: [] };
   let waiting = [notice];
   const p = await open({}, { take_notices: () => { const state = waiting; waiting = []; return { ok: true, state }; } });
   assert.equal(p.h.toasts.length, 1);  // came before the panel was drawn
@@ -242,7 +249,7 @@ test('a check leaves what is known on the screen', async () => {
 });
 
 test('add-ons that were not updated say why on their page', async () => {
-  const p = await open({ addons: [addons], results: [{ key: 'system:addons', name: 'Add-ons', ok: false, partial: false, error: 'No space.', restart: false }] });
+  const p = await open({ addons: [addons], results: [{ kind: 'update', key: 'system:addons', name: 'Add-ons', ok: false, partial: false, error: 'No space.', restart: false }] });
   p.enter('Add-ons');
   assert.ok(p.text().includes('Not updated: Add-ons') && p.text().includes('No space.'));
 });
@@ -257,7 +264,7 @@ test('an app page says "Up to date" only when that is known', async () => {
     return p.text();
   };
   assert.ok((await now({ installed: [known('One')] })).includes('Up to date'));
-  const failed = [{ key: app('One').key, name: 'One', ok: false, partial: false, error: 'It is not installed any more.', restart: false }];
+  const failed = [{ kind: 'update', key: app('One').key, name: 'One', ok: false, partial: false, error: 'It is not installed any more.', restart: false }];
   const gone = await now({ results: failed });
   assert.ok(gone.includes('Not installed any more') && !gone.includes('Up to date') && !gone.includes('Skip this app'));
   const unsure = await now({ installed: [known('One')], problems: ['One could not be checked.'] });
@@ -322,7 +329,7 @@ test('add-ons without a working source are not called up to date', async () => {
 
 test('an app that lacks only an add-on is not called "not updated"', async () => {
   let waiting = [];
-  const results = [{ key: app('One').key, name: 'One', ok: false, partial: true, error: 'It is updated, but not all of its add-ons are.', restart: false }];
+  const results = [{ kind: 'update', key: app('One').key, name: 'One', ok: false, partial: true, error: 'It is updated, but not all of its add-ons are.', restart: false }];
   const p = await open({ apps: [app('One')], installed: [known('One')] },
     { take_notices: () => { const state = waiting; waiting = []; return { ok: true, state }; } });
   p.enter('One');
@@ -331,7 +338,7 @@ test('an app that lacks only an add-on is not called "not updated"', async () =>
   await settle();
   const page = p.text();
   assert.ok(page.includes('Updated, but not all add-ons') && page.includes('It is updated, but') && !page.includes('Not updated'));
-  waiting = [{ kind: 'finished', auto: false, done: [], partial: ['One'], failed: ['Two'], restart: [] }];
+  waiting = [{ kind: 'finished', what: 'update', keys: [], auto: false, done: [], partial: ['One'], failed: ['Two'], restart: [] }];
   p.h.emit('notice');
   await settle();
   assert.equal(p.h.toasts.at(-1).body, 'Not all add-ons of One were updated. Could not update Two.');
@@ -340,7 +347,7 @@ test('an app that lacks only an add-on is not called "not updated"', async () =>
 });
 
 test('an open app that is updated in part has to be restarted too', async () => {
-  const results = [{ key: app('One').key, name: 'One', ok: false, partial: true, error: 'It is updated, but not all of its add-ons are.', restart: true }];
+  const results = [{ kind: 'update', key: app('One').key, name: 'One', ok: false, partial: true, error: 'It is updated, but not all of its add-ons are.', restart: true }];
   const p = await open({ apps: [app('One')], installed: [known('One')] });
   p.enter('One');
   p.answers.state = { installed: [known('One')], results };
@@ -355,7 +362,7 @@ test('the end of an update is told on a page that does not show it', async () =>
   let waiting = [];
   const p = await open({}, { take_notices: () => { const state = waiting; waiting = []; return { ok: true, state }; } });
   const end = async () => {
-    waiting = [{ kind: 'finished', auto: false, done: ['One'], partial: [], failed: [], restart: [] }];
+    waiting = [{ kind: 'finished', what: 'update', keys: [], auto: false, done: ['One'], partial: [], failed: [], restart: [] }];
     p.h.emit('notice');
     await settle();
     return p.h.toasts.length;
@@ -363,4 +370,128 @@ test('the end of an update is told on a page that does not show it', async () =>
   assert.equal(await end(), 0);
   p.enter('Settings');
   assert.equal(await end(), 1);
+});
+
+const paint = { ref: 'app/io.x.Paint/x86_64/stable', name: 'Paint', description: 'A photo editor', version: '3', size: 5,
+  places: ['system', 'user'].map(scope => ({ key: `${scope}:app/io.x.Paint/x86_64/stable`, scope, source: 'lab' })) };
+const lookAt = (key, source) => ok({}, { offer: { key, source, permissions: ['network', 'file access: home'], size: 7_000_000 } });
+
+/** The panel with the results of a search on the screen. */
+async function searched(responses = {}, globals) {
+  const p = await open({}, { search: () => ok(p.answers.state, { found: { items: [paint], more: 3, problem: '' } }), look_at: lookAt, ...responses }, globals);
+  p.enter('Install an app');
+  const field = all(p.panel()).find(n => n.type === 'TextField');
+  field.props.onChange({ target: { value: 'paint' } });
+  p.panel();
+  await p.press('Search');
+  return p;
+}
+
+test('an app is searched for, looked at and installed with what was shown', async () => {
+  const p = await searched();
+  assert.deepEqual(p.sent('search'), [['paint']]);
+  assert.ok(p.text().includes('A photo editor') && p.text().includes('3 more'));
+  p.enter('Paint');
+  await settle();
+  const [system, user] = paint.places.map(place => place.key);
+  assert.deepEqual(p.sent('look_at'), [[system, 'lab']]);
+  assert.ok(p.text().includes('network, file access: home') && p.text().includes('up to 7.0 MB'));
+  // for the user alone: asked about anew, and nothing can be installed until it is answered
+  all(p.panel()).find(n => n.props?.rgOptions).props.onChange({ data: 1 });
+  assert.ok(!all(p.panel()).some(n => n.type === 'ButtonItem' && [].concat(n.props.children).includes('Install')));
+  await settle();
+  assert.deepEqual(p.sent('look_at').at(-1), [user, 'lab']);
+  await p.press('Install');
+  assert.deepEqual(p.sent('install'), [[user, 'lab', ['network', 'file access: home']]]);
+  const running = await p.now({ job: job({ kind: 'install', key: user, name: 'Paint', total: 1 }) });
+  assert.ok(running.includes('Installing Paint…') && !running.includes('Stop after this one'));
+  // once it is there the page is the app's own
+  const there = await p.now({ installed: [known('Paint', { key: user, scope: 'user', version: '3' })],
+    results: [{ kind: 'install', key: user, name: 'Paint', ok: true, partial: false, error: '', restart: false }] });
+  assert.ok(there.includes('Installed') && there.includes('Uninstall') && !there.includes('What it may use'));
+  assert.equal(p.sent('look_at').length, 2);
+});
+
+test('an app that cannot be installed says why and can be tried again', async () => {
+  const p = await searched({ look_at: { ok: false, error: 'This app is not offered any more. Search again.' } });
+  p.enter('Paint');
+  await settle();
+  assert.ok(p.text().includes('not offered any more'));
+  await p.press('Try again');
+  assert.equal(p.sent('look_at').length, 2);
+  const failed = await p.now({ results: [{ kind: 'install', key: paint.places[0].key, name: 'Paint', ok: false, partial: false, error: 'No space.', restart: false }] });
+  assert.ok(failed.includes('Not installed') && failed.includes('No space.'));
+});
+
+test('a search waits for a word and a failed one leaves no old results', async () => {
+  let works = true;
+  const p = await searched({ search: () => works ? ok({}, { found: { items: [paint], more: 0, problem: '' } }) : { ok: false, error: 'No network.' } });
+  works = false;
+  await p.press('Search');
+  assert.ok(p.text().includes('No network.') && !p.text().includes('A photo editor'));
+  const q = await open();
+  q.enter('Install an app');
+  const button = all(q.panel()).find(n => n.type === 'ButtonItem' && [].concat(n.props.children).includes('Search'));
+  assert.equal(button.props.disabled, true);
+});
+
+test('an app is uninstalled after a question, from the list of installed apps', async () => {
+  const p = await open({ installed: [known('One'), known('Old', { installed: false, skipped: true })] });
+  p.enter('Installed apps');
+  assert.ok(p.text().includes('1.0 · 9.0 MB') && !p.text().includes('Old'));
+  p.enter('One');
+  await p.press('Uninstall');
+  assert.deepEqual(p.sent('uninstall'), []);
+  assert.ok(JSON.stringify(p.h.modal).includes('saved data stay'));
+  all(p.h.modal).find(n => n.props?.onOK).props.onOK();
+  await settle();
+  assert.deepEqual(p.sent('uninstall'), [[app('One').key]]);
+  const result = { kind: 'uninstall', key: app('One').key, name: 'One', partial: false, restart: false };
+  const refused = await p.now({ installed: [known('One')], results: [{ ...result, ok: false, error: 'It is open. Close it and try again.' }] });
+  assert.ok(refused.includes('Not uninstalled') && refused.includes('It is open.'));
+  const gone = await p.now({ results: [{ ...result, ok: true, error: '' }] });
+  assert.ok(gone.includes('Not installed any more') && !gone.includes('"Uninstall"'));
+});
+
+/** A Steam that names a new shortcut after its program and forgets the options until they are set. */
+function steam(library = []) {
+  const apps = [...library], removed = [];
+  const find = id => apps.find(a => a.appid === id);
+  return { apps, removed, globals: { appStore: { allApps: apps }, SteamClient: { Apps: {
+    AddShortcut: async (name, exe) => { apps.push({ appid: 7, app_type: 0x40000000, name: 'flatpak', exe: `"${exe}"`, options: '' }); return 7; },
+    SetShortcutName: (id, name) => { find(id).name = name; },
+    SetShortcutLaunchOptions: (id, options) => { find(id).options = options; },
+    RemoveShortcut: id => { removed.push(id); apps.splice(apps.findIndex(a => a.appid === id), 1); },
+    RegisterForAppDetails: (id, callback) => { const a = find(id); callback({ strShortcutExe: a.exe, strShortcutLaunchOptions: a.options }); return { unregister() {} }; },
+  } } } };
+}
+const ONE = 'run --system --arch=x86_64 --branch=stable io.x.One';
+
+test('an app is added to Steam once, and its shortcut goes with it', async () => {
+  const other = { appid: 3, app_type: 0x40000000, name: 'Mine', exe: '"/usr/bin/flatpak"', options: 'run io.x.One' };
+  const s = steam([other, { appid: 4, app_type: 1 }]);
+  let waiting = [];
+  const p = await open({ installed: [known('One')] }, { take_notices: () => { const state = waiting; waiting = []; return { ok: true, state }; } }, s.globals);
+  p.enter('Installed apps');
+  p.enter('One');
+  await settle();
+  await p.press('Add to Steam');
+  await p.h.advance?.(500);
+  await settle();
+  assert.deepEqual(s.apps.at(-1), { appid: 7, app_type: 0x40000000, name: 'One', exe: '"/usr/bin/flatpak"', options: ONE });
+  assert.ok(p.text().includes('In your Steam library'));
+  waiting = [{ kind: 'finished', what: 'uninstall', auto: false, keys: [app('One').key], done: ['One'], partial: [], failed: [], restart: [] }];
+  p.h.emit('notice');
+  await settle();
+  // one the user made is left alone
+  assert.deepEqual(s.removed, [7]);
+  assert.equal(p.h.toasts.at(-1).body, 'Uninstalled One.');
+});
+
+test('without what Steam needs for it there is no button', async () => {
+  const p = await open({ installed: [known('One')] });
+  p.enter('Installed apps');
+  p.enter('One');
+  await settle();
+  assert.ok(!p.text().includes('Add to Steam') && p.text().includes('Uninstall'));
 });
