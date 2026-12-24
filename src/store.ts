@@ -75,10 +75,12 @@ export type View = {
   /** The last search, kept while its results are opened one after another. */
   search: { text: string; busy: boolean; found: Found | null };
   offer: Offer | null;
+  /** The control of an update, installation or removal that was asked for and is not answered yet. */
+  starting: string;
 };
 
 export class Store {
-  private view: View = { state: null, error: "", refused: {}, search: { text: "", busy: false, found: null }, offer: null };
+  private view: View = { state: null, error: "", refused: {}, search: { text: "", busy: false, found: null }, offer: null, starting: "" };
   private listeners = new Set<() => void>();
   private asked = 0;
   private shown = 0;
@@ -161,13 +163,20 @@ export class Store {
     return answer;
   }
 
+  /** Shown at once, also when a busy console takes a moment to answer. */
+  private async begin(control: string, call: Promise<Answer>) {
+    this.publish({ starting: control });
+    await this.ask(control, call);
+    this.publish({ starting: "" });
+  }
+
   /** The panel was opened: a check of its own only when the last one is old. */
   async open() {
     await this.refresh();
     if (this.view.state) await this.take(check(true));
   }
   check = () => this.ask("check", check(false));
-  update = (keys: string[], accepted: Accepted | null) => this.ask("update", update(keys, accepted));
+  update = (keys: string[], accepted: Accepted | null) => this.begin("update", update(keys, accepted));
   stopQueue = () => this.ask("update", stopQueue());
   setOption = (name: string, value: number | boolean) => this.ask(name, setOption(name, value));
   setSkipped = (key: string, on: boolean) => this.ask(key, setSkipped(key, on));
@@ -185,8 +194,8 @@ export class Store {
     const answer = await this.ask("offer", lookAt(place.key, place.source));
     if (answer.offer) this.publish({ offer: answer.offer });
   };
-  install = (offer: Offer) => this.ask("offer", install(offer.key, offer.source, offer.permissions));
-  uninstall = (key: string) => this.ask("uninstall", uninstall(key));
+  install = (offer: Offer) => this.begin("offer", install(offer.key, offer.source, offer.permissions));
+  uninstall = (key: string) => this.begin("uninstall", uninstall(key));
   findUnused = () => this.ask("unused", findUnused());
   removeUnused = (unused: Unused[]) => {
     this.removing = true;

@@ -7,7 +7,7 @@ import { ActionButton, colors, confirmAction, Icon, infoRow, notify, PageHeader,
 import { FC, ReactNode, useEffect, useRef, useState } from "react";
 import { addShortcut, canAdd, shortcuts } from "./steam";
 import { App, Listed, NAME, Offer, State, Store, View } from "./store";
-import { addonItems, appLine, appName, change, INTERVALS, jobLine, names, ready, RUNS, size, status, total, trouble, unreachable, upTo } from "./text";
+import { addonItems, appLine, appName, change, finishing, INTERVALS, jobLine, names, nowLine, ready, RUNS, size, status, total, trouble, unreachable, upTo } from "./text";
 
 declare const __PLUGIN_VERSION__: string;  // plugin.json's version, put in place by rollup.config.js
 
@@ -45,11 +45,11 @@ const startUpdate = (store: Store, keys: string[], apps: App[], shown = false) =
 };
 
 const JobRow: FC<Props> = ({ store, state }) => {
-  const job = state.job!, line = jobLine(state);
+  const job = state.job!, line = jobLine(state), percent = job.kind === "check" ? null : job.percent;
   return <>
     <PanelSectionRow>
       <Field label={line.title} description={line.text} childrenLayout="below" childrenContainerWidth="max" bottomSeparator="none" focusable>
-        <ProgressBar indeterminate={job.percent == null} nProgress={job.percent ?? 0} focusable={false} />
+        <ProgressBar indeterminate={percent == null} nProgress={percent ?? 0} focusable={false} />
       </Field>
     </PanelSectionRow>
     {job.kind === "update" && job.index < job.total && <PanelSectionRow>
@@ -73,7 +73,7 @@ const Main: FC<Props & { left: string; open(page: Page): void }> = ({ store, vie
   const visible = useQuickAccessVisible();
   const apps = ready(state), parts = addonItems(state), now = status(state);
   // a check leaves on the screen what is known, unless that is nothing
-  const checking = state.job?.kind === "check" && !!state.tried_at, busy = !!state.job && !checking;
+  const checking = state.job?.kind === "check" && !!state.tried_at && !finishing(state), busy = !!state.job && !checking;
   const keys = [...apps.map(app => app.key), ...state.addons.map(group => group.key)];
   // the row of an updated app is gone, so the D-pad goes to one that is always there
   const rows = [...state.apps.map(app => app.key), ...(parts.length ? ["addons"] : []), "apps", "search", "settings", "unused", "about"];
@@ -83,8 +83,8 @@ const Main: FC<Props & { left: string; open(page: Page): void }> = ({ store, vie
       {busy ? <JobRow store={store} view={view} state={state} />
         : infoRow(now.warn ? warn(now.title) : now.title, now.text)}
       {!busy && !!keys.length && <PanelSectionRow>
-        <ActionButton disabled={checking} description={view.refused.update && described("", view.refused.update)}
-          onClick={() => startUpdate(store, keys, apps)}>Update all</ActionButton>
+        <ActionButton disabled={checking || !!view.starting} description={view.refused.update && described("", view.refused.update)}
+          onClick={() => startUpdate(store, keys, apps)}>{view.starting === "update" ? "Starting…" : "Update all"}</ActionButton>
       </PanelSectionRow>}
       {!busy && <PanelSectionRow>
         <ActionButton description={view.refused.check && described("", view.refused.check)}
@@ -94,10 +94,10 @@ const Main: FC<Props & { left: string; open(page: Page): void }> = ({ store, vie
     </PanelSection>
     <Results state={state} />
     {!!(state.apps.length || parts.length || state.held_addons.length || state.unreachable.length) && <PanelSection title="Available">
-      {state.apps.map(app => <SectionLink key={app.key} title={appName(app)} icon={BoxIcon} description={appLine(app)}
+      {state.apps.map(app => <SectionLink key={app.key} title={appName(app)} icon={BoxIcon} description={nowLine(state.job, app.key) || appLine(app)}
         focus={back === app.key && visible} onOpen={() => open({ at: "app", key: app.key, name: appName(app), from: "main" })} />)}
       {!!parts.length && <SectionLink title="Add-ons" icon={PartsIcon} focus={back === "addons" && visible}
-        description={`${parts.length} · ${upTo(total(parts))}`} onOpen={() => open({ at: "addons" })} />}
+        description={state.addons.map(group => nowLine(state.job, group.key)).find(Boolean) || `${parts.length} · ${upTo(total(parts))}`} onOpen={() => open({ at: "addons" })} />}
       {!!state.held_addons.length && infoRow("Add-ons held back in Flatpak", names(state.held_addons))}
       {unreachable(state).map(line => <div key={line}>{infoRow("Cannot be checked", line)}</div>)}
     </PanelSection>}
@@ -165,8 +165,8 @@ const AppPage: FC<Props & { page: { key: string; name: string } }> = ({ store, v
       {app?.replaced && infoRow(warn("Replaced by another app"), `Its developers moved to ${app.replaced}. Switch to it in Discover in Desktop Mode.`)}
       {app && !!app.permissions.length && infoRow(warn("Asks for new permissions"), app.permissions.join(", "))}
       {app && !app.held && !app.replaced && <PanelSectionRow>
-        <ActionButton disabled={!!state.job} description={view.refused.update && described("", view.refused.update)}
-          onClick={() => startUpdate(store, [app.key], [app], true)}>{app.permissions.length ? "Allow and update" : "Update"}</ActionButton>
+        <ActionButton disabled={!!state.job || !!view.starting} description={view.refused.update && described("", view.refused.update)}
+          onClick={() => startUpdate(store, [app.key], [app], true)}>{view.starting === "update" ? "Starting…" : app.permissions.length ? "Allow and update" : "Update"}</ActionButton>
       </PanelSectionRow>}
     </>}
     {(known?.installed || skipped) && <PanelSectionRow>
@@ -176,8 +176,8 @@ const AppPage: FC<Props & { page: { key: string; name: string } }> = ({ store, v
     {known?.installed && !mine && <>
       <SteamRow app={{ key: page.key, name: appName(known) }} />
       <PanelSectionRow>
-        <ActionButton disabled={!!state.job} onClick={remove}
-          description={described(known.size ? `Takes ${size(known.size)}` : undefined, view.refused.uninstall)}>Uninstall</ActionButton>
+        <ActionButton disabled={!!state.job || !!view.starting} onClick={remove}
+          description={described(known.size ? `Takes ${size(known.size)}` : undefined, view.refused.uninstall)}>{view.starting === "uninstall" ? "Starting…" : "Uninstall"}</ActionButton>
       </PanelSectionRow>
     </>}
   </PanelSection>;
@@ -262,7 +262,7 @@ const OfferPage: FC<Props & { page: { ref: string; name: string } }> = ({ store,
         {infoRow("Source", `${offer.source} · ${app.ref.split("/")[1]}`)}
       </>}
       <PanelSectionRow>
-        {offer ? <ActionButton onClick={() => install(offer)}>Install</ActionButton>
+        {offer ? <ActionButton disabled={!!view.starting} onClick={() => install(offer)}>{view.starting === "offer" ? "Starting…" : "Install"}</ActionButton>
           : <ActionButton disabled={!refused} onClick={again}>{refused ? "Try again" : "Reading what it needs…"}</ActionButton>}
       </PanelSectionRow>
     </>}
@@ -272,10 +272,10 @@ const OfferPage: FC<Props & { page: { ref: string; name: string } }> = ({ store,
 const AddonsPage: FC<Props> = ({ store, view, state }) => <>
   <PanelSection>
     {infoRow("What these are", "Parts that apps share, such as graphics drivers and translations.")}
-    {state.job?.kind === "update" ? <JobRow store={store} view={view} state={state} />
+    {state.job?.kind === "update" || finishing(state) ? <JobRow store={store} view={view} state={state} />
       : !!state.addons.length && <PanelSectionRow>
-        <ActionButton disabled={!!state.job} description={view.refused.update && described("", view.refused.update)}
-          onClick={() => void store.update(state.addons.map(group => group.key), null)}>Update add-ons</ActionButton>
+        <ActionButton disabled={!!state.job || !!view.starting} description={view.refused.update && described("", view.refused.update)}
+          onClick={() => void store.update(state.addons.map(group => group.key), null)}>{view.starting === "update" ? "Starting…" : "Update add-ons"}</ActionButton>
       </PanelSectionRow>}
     {!state.job && state.results.filter(r => !r.ok && r.key.endsWith(":addons")).map(r =>
       <div key={r.key}>{infoRow(warn(`Not updated: ${r.name}`), r.error)}</div>)}
@@ -354,7 +354,7 @@ const UnusedPage: FC<Props> = ({ store, view, state }) => {
 
 const TITLES = { apps: "Installed apps", search: "Install an app", addons: "Add-ons", settings: "Settings", skipped: "Skipped apps", unused: "Unused add-ons", about: "About" };
 
-const Content: FC<{ store: Store; updates: UpdateController }> = ({ store, updates }) => {
+const Panel: FC<{ store: Store; updates: UpdateController }> = ({ store, updates }) => {
   const [view, setView] = useState(store.get());
   const [page, setPage] = useKeptState<Page>("page", { at: "main" });
   const [left, setLeft] = useState("");  // the page just closed: its row takes the D-pad back
@@ -363,12 +363,12 @@ const Content: FC<{ store: Store; updates: UpdateController }> = ({ store, updat
     const off = store.subscribe(() => setView(store.get()));
     void store.open();
     return off;
-  }, []);
+  }, [store]);
   useEffect(() => {
     store.visible = visible;
     store.showsResults = visible && page.at === "main";
     return () => { store.visible = store.showsResults = false; };
-  }, [visible, page.at]);
+  }, [store, visible, page.at]);
   const { state, error } = view;
   if (!state) return <>
     {statusPlaceholder({ label: `${NAME} unavailable`, error: error || null, onRetry: () => void store.open() })}
@@ -407,16 +407,34 @@ const Content: FC<{ store: Store; updates: UpdateController }> = ({ store, updat
   </PageShell>;
 };
 
+type Running = { draw(): ReactNode; redraws: Set<() => void> };
+const shared = window as unknown as { deckyFlatpaksPanel?: Running };
+
+/** Draws the panel of the copy of the plugin that runs now. After an update Decky goes on showing the content of the old
+ *  copy when its page was the last one open, and that one hears nothing any more. */
+const Content: FC = () => {
+  const [, redraw] = useState({});
+  useEffect(() => {
+    const again = () => redraw({}), redraws = shared.deckyFlatpaksPanel?.redraws;
+    redraws?.add(again);
+    return () => { redraws?.delete(again); };
+  }, []);
+  return shared.deckyFlatpaksPanel?.draw();
+};
+
 export default definePlugin(() => {
   const store = new Store();
   store.start();
   // belongs to the plugin, not the panel: closing the menu keeps a check or a download going
   const updates = new UpdateController({ channels: true, check: checkUpdates, download: downloadUpdate }, "deckyflatpaks");
   updates.watch();
+  const redraws = shared.deckyFlatpaksPanel?.redraws ?? new Set();
+  shared.deckyFlatpaksPanel = { draw: () => <Panel store={store} updates={updates} />, redraws };
+  redraws.forEach(redraw => redraw());
   return {
     name: NAME,
     titleView: <div className={staticClasses.Title}>{NAME}</div>,
-    content: <Content store={store} updates={updates} />,
+    content: <Content />,
     icon: <Icon>{BoxIcon}</Icon>,
     onDismount: () => {
       updates.dispose();

@@ -16,10 +16,10 @@ const addons = { key: 'system:addons', scope: 'system', items: [
 const job = (over = {}) => ({ kind: 'update', key: app('One').key, name: 'One', index: 1, total: 3, percent: 40, stopping: false, ...over });
 const ok = (over = {}, more = {}) => ({ ok: true, state: { ...base, ...over }, ...more });
 
-/** The started plugin with its panel open; `state` answers every call, and a test may change it. */
-async function open(state = {}, responses = {}, globals = {}) {
+/** The started plugin with its panel open; `state` answers every call but the `late` ones, and a test may change it. */
+async function open(state = {}, responses = {}, globals = {}, late = []) {
   const answers = { state };
-  const names = ['get_state', 'check', 'update', 'stop_queue', 'set_option', 'set_skipped', 'find_unused', 'install', 'uninstall'];
+  const names = ['get_state', 'check', 'update', 'stop_queue', 'set_option', 'set_skipped', 'find_unused', 'install', 'uninstall'].filter(name => !late.includes(name));
   const h = harness({ globals, keep: ['Content'], ui: { showModal: node => { h.modal = node; return { Close() {} }; } }, responses: {
     ...Object.fromEntries(names.map(name => [name, () => ok(answers.state)])),
     remove_unused: () => ok(answers.state, { removed: 1, freed: 7_000_000 }), take_notices: { ok: true, state: [] },
@@ -217,6 +217,56 @@ test('news found with the panel open bring no toast, also not later', async () =
   assert.equal(p.h.toasts.length, 0);
 });
 
+test('after an update of the plugin the open panel is the new one', async () => {
+  const p = await open({ apps: [app('One'), app('Two')] });
+  p.plugin.onDismount();
+  p.h.exports.default();
+  // the content is still the old one's, as Decky keeps it; React draws it again by itself
+  p.panel();
+  await settle();
+  assert.ok((await p.now({ apps: [app('One'), app('Two')], job: job() })).includes('Updating One…'));
+  p.h.emit('progress', job({ percent: 80 }));
+  assert.equal(find(p.panel(), 'ProgressBar').props.nProgress, 80);
+  assert.ok((await p.now({ apps: [app('Two')] })).includes('1 app update'));
+  assert.ok(!p.text().includes('Updating One…'));
+});
+
+test('an update shows that it runs from the press to the end', async () => {
+  const p = await open({ apps: [app('One'), app('Two')], addons: [addons] }, {}, {}, ['update']);
+  await p.press('Update all');
+  const button = all(p.panel()).find(n => n.type === 'ButtonItem' && [].concat(n.props.children).includes('Starting…'));
+  assert.ok(button.props.disabled && !p.text().includes('Update all'));
+  p.answers.state = { apps: [app('One'), app('Two')], addons: [addons], job: job() };
+  p.h.respond('update', ok(p.answers.state));
+  await settle();
+  assert.ok(find(p.panel(), 'Field', 'Updating One…') && !p.text().includes('Starting…'));
+  assert.equal(find(p.panel(), 'Field', 'One').props.description, 'Updating… · 40%');
+  assert.ok(!find(p.panel(), 'Field', 'Two').props.description.includes('Updating'));
+  await p.now({ addons: [addons], job: job({ key: 'system:addons', name: 'Add-ons', index: 3, percent: null }) });
+  assert.equal(find(p.panel(), 'Field', 'Add-ons').props.description, 'Updating…');
+  // the check that ends it is a part of it
+  const text = await p.now({ apps: [app('Two')], job: job({ kind: 'check', index: 3, percent: 100 }) });
+  assert.ok(text.includes('Almost done…') && !text.includes('Update all') && !text.includes('Check for updates'));
+  assert.ok(find(p.panel(), 'ProgressBar').props.indeterminate);
+  assert.ok((await p.now({ apps: [app('Two')] })).includes('Update all'));
+  await p.now({ addons: [addons], job: job({ kind: 'check', key: 'system:addons', total: 1 }) });
+  p.enter('Add-ons');
+  assert.ok(p.text().includes('Almost done…') && !p.text().includes('Update add-ons'));
+});
+
+test('only the button that was pressed says that it starts', async () => {
+  const p = await open({ apps: [app('One')], installed: [known('One')] }, {}, {}, ['uninstall']);
+  p.enter('One');
+  await p.press('Uninstall');
+  all(p.h.modal).find(n => n.props?.onOK).props.onOK();
+  await settle();
+  const buttons = all(p.panel()).filter(n => n.type === 'ButtonItem').map(n => [[].concat(n.props.children).join(''), !!n.props.disabled]);
+  assert.deepEqual(buttons, [['‹ Decky Flatpaks', false], ['Update', true], ['Starting…', true]]);
+  p.h.respond('uninstall', { ok: false, error: { name: 'refused', message: 'Something else is still running.' } });
+  await settle();
+  assert.ok(!p.text().includes('Starting…') && p.text().includes('Something else is still running.'));
+});
+
 test('an unloaded plugin hears nothing', async () => {
   const p = await open();
   const before = p.h.calls.length;
@@ -237,12 +287,12 @@ test('another build of the same version is not "1.0 → 1.0"', async () => {
 });
 
 test('a check leaves what is known on the screen', async () => {
-  const p = await open({ apps: [app('One')], job: job({ kind: 'check', percent: null }) });
+  const p = await open({ apps: [app('One')], job: job({ kind: 'check', total: 0, percent: null }) });
   assert.ok(p.text().includes('1 app update') && p.text().includes('Checked 5 min ago'));
   assert.equal(all(p.panel()).find(n => n.type === 'ButtonItem' && [].concat(n.props.children).includes('Update all')).props.disabled, true);
   await p.press('Checking for updates…');
   // nothing is known before the first one
-  p.answers.state = { tried_at: 0, checked_at: 0, job: job({ kind: 'check' }) };
+  p.answers.state = { tried_at: 0, checked_at: 0, job: job({ kind: 'check', total: 0 }) };
   p.h.emit('changed');
   await settle();
   assert.ok(find(p.panel(), 'ProgressBar') && !p.text().includes('Not checked yet'));

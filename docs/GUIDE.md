@@ -17,7 +17,7 @@ The first row says how many updates are waiting, the most there is to download, 
 - **Check for updates** asks all sources again. Opening the panel does the same when the last check is older than 10 minutes.
 - **Stop after this one**, while updates run, ends the queue after the current app. Automatic updates do not start the rest again before the next check.
 
-You can close the menu during an update. The panel shows the same progress when you open it again. After the end, **Last update** lists what was updated, what was not and why, and which open apps have to be started again to use the new version.
+While updates run, the panel shows which app is updated, its place in the queue and the percentage, also on the app's row in the list. The run ends with a short check, shown as **Almost done…**. You can close the menu during an update. The panel shows the same progress when you open it again. After the end, **Last update** lists what was updated, what was not and why, and which open apps have to be started again to use the new version.
 
 **Available** lists the apps with their versions. "New build" means that the app changed but its version number did not, or that its source did not name the new one. An app installed both for the system and only for you appears twice, marked **(system)** and **(user)**.
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Additional terms under GPL section 7: see ADDITIONAL-TERMS.md
 // What the panel says about the backend's state, apart from the panel so that it can be read and tested in one place.
-import type { App, Done, Item, Notice, State, What } from "./store";
+import type { App, Done, Item, Job, Notice, State, What } from "./store";
 
 const count = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
 
@@ -38,6 +38,10 @@ const join = (...parts: Array<string | false | undefined>) => parts.filter(Boole
 /** The same app in the other installation needs telling apart. */
 export const appName = (app: { name: string; scope: string | null; both: boolean }) =>
   app.both ? `${app.name} (${app.scope})` : app.name;
+
+/** On the row of what is updated now. */
+export const nowLine = (job: Job | null, key: string): string =>
+  job?.kind === "update" && job.key === key ? join("Updating…", job.percent != null && `${job.percent}%`) : "";
 
 export const appLine = (app: App): string => join(
   app.held ? "Held back in Flatpak" : app.replaced ? "Replaced by another app" : app.skipped && "Skipped",
@@ -78,9 +82,12 @@ export const unreachable = (state: State): string[] => {
   });
 };
 
+/** The check at the end of a run belongs to it: what is on the list is not certain before. */
+export const finishing = (state: State) => state.job?.kind === "check" && state.job.total > 0;
+
 export const jobLine = (state: State): { title: string; text: string } => {
   const job = state.job!;
-  if (job.kind === "check") return { title: "Checking for updates…", text: "" };
+  if (job.kind === "check") return finishing(state) ? { title: "Almost done…", text: "Checking what is left" } : { title: "Checking for updates…", text: "" };
   if (job.kind === "unused") return { title: "Looking for unused add-ons…", text: "" };
   if (job.kind === "remove") return { title: "Removing unused add-ons…", text: "" };
   if (job.kind === "look") return { title: "Reading what it needs…", text: "" };
