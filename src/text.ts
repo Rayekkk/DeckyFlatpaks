@@ -68,10 +68,14 @@ export const status = (state: State): { title: string; text: string; warn?: bool
   return { title: left ? "Nothing else to update" : "Everything is up to date", text: checkedLine(state) };
 };
 
-/** What nobody can check, in one line. */
-export const unreachable = (state: State): string => {
-  const list = [...new Set(state.unreachable.map(item => item.name))];  // two branches of one add-on have one name
-  return `${names(list)}. ${list.length === 1 ? "It has" : "They have"} no working source.`;
+/** What nobody can check: all of it by name, one line for each source. */
+export const unreachable = (state: State): string[] => {
+  const sources = [...new Set(state.unreachable.map(item => item.source))];
+  return sources.map(source => {
+    const items = state.unreachable.filter(item => item.source === source).map(item => item.name);
+    // two branches of one add-on have one name
+    return `${[...new Set(items)].join(", ")}. No working source${source && ` (${source})`}.`;
+  });
 };
 
 export const jobLine = (state: State): { title: string; text: string } => {

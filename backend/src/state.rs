@@ -135,6 +135,8 @@ pub struct Known {
     pub key: String,
     pub id: String,
     pub name: String,
+    /// The source it came from; empty in a check saved by an older version.
+    pub origin: String,
 }
 
 impl Known {
@@ -143,6 +145,7 @@ impl Known {
             key: app_key(scope, &i.full_ref()),
             id: i.id.clone(),
             name: i.name.clone(),
+            origin: i.origin.clone(),
         }
     }
 }

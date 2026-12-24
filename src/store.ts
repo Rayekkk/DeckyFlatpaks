@@ -27,7 +27,7 @@ export type State = {
   /** Names of the add-ons Flatpak was told to hold back. */
   held_addons: string[];
   /** Apps and add-ons that come from no working source, so nobody can say whether they have an update. */
-  unreachable: Array<{ key: string; name: string }>;
+  unreachable: Array<{ key: string; name: string; source: string }>;
   /** What the last check could not reach, and why it failed altogether. */
   problems: string[]; error: string;
   /** Seconds since 1970, by the backend's clock. */

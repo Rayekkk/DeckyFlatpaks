@@ -377,7 +377,7 @@ impl<C: Console + 'static> Service<C> {
             .into_iter()
             .flat_map(|scope| lost(scope).map(move |i| (scope, i)));
         let unreachable: Vec<Value> = unreachable
-            .map(|(scope, i)| json!({"key": i.key, "name": name_in(&i.name, scope, both(i))}))
+            .map(|(scope, i)| json!({"key": i.key, "name": name_in(&i.name, scope, both(i)), "source": i.origin}))
             .collect();
         let held: Vec<&String> = all.iter().flat_map(|(_, f)| &f.held).collect();
         json!({

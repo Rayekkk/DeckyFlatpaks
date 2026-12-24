@@ -360,6 +360,15 @@ fn only_whole_refs_reach_flatpak() {
 }
 
 #[test]
+fn a_source_has_one_clean_name() {
+    let list = br#"[{"ref": "io.x.One/x86_64/stable", "origin": "bad\nsource\u001b"}]"#;
+    let sources = br#"[{"name": "bad\nsource\u001b", "url": "https://x.org/", "options": ""}]"#;
+    let origin = parse_list(list).unwrap().remove(0).origin;
+    assert_eq!(origin, "bad source");
+    assert!(parse_sources(sources).unwrap().contains(&origin));
+}
+
+#[test]
 fn a_source_works_when_it_has_an_address_and_is_not_switched_off() {
     let sources = br#"[
         {"name": "flathub", "url": "https://dl.flathub.org/repo/", "options": ""},

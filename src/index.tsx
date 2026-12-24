@@ -95,7 +95,7 @@ const Main: FC<Props & { left: string; open(page: Page): void }> = ({ store, vie
       {!!parts.length && <SectionLink title="Add-ons" icon={PartsIcon} focus={back === "addons" && visible}
         description={`${parts.length} · ${upTo(total(parts))}`} onOpen={() => open({ at: "addons" })} />}
       {!!state.held_addons.length && infoRow("Add-ons held back in Flatpak", names(state.held_addons))}
-      {!!state.unreachable.length && infoRow("Cannot be checked", unreachable(state))}
+      {unreachable(state).map(line => <div key={line}>{infoRow("Cannot be checked", line)}</div>)}
     </PanelSection>}
     <PanelSection title="More">
       <SectionLink title="Settings" icon={GearIcon} focus={back === "settings" && visible} onOpen={() => open({ at: "settings" })}

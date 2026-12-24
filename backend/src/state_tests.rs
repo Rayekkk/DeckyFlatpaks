@@ -301,3 +301,11 @@ proptest! {
         }
     }
 }
+
+#[test]
+fn a_saved_check_without_sources_is_still_read() {
+    let saved = json!({"system": {"unreachable": [{"key": "k", "id": "i", "name": "One"}]}});
+    let checked: Checked = serde_json::from_value(saved).unwrap();
+    let lost = &checked.system.unreachable[0];
+    assert_eq!((lost.name.as_str(), lost.origin.as_str()), ("One", ""));
+}

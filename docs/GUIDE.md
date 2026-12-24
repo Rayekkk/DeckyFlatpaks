@@ -63,7 +63,7 @@ The last row of the panel: the version, the license, Rayek's store and [updates 
 | "Its list of changes does not look right, so it was left alone." | The app's source gives Flatpak names that imitate its own output. The plugin does not agree to such an update |
 | "Not in place: …" | These add-ons were not updated, the others were. The reason is next to them |
 | "… is missing. …" | A shared part is not installed and the plugin cannot tell which runtime brings it. Updating in Discover in Desktop Mode installs it |
-| "Cannot be checked" | These apps or add-ons come from a source that was removed, is switched off or has no address, so nobody can say whether there is a new version. They still work. To get updates, turn the source on or add it again in Desktop Mode, or install the app from another source |
+| "Cannot be checked" | These apps or add-ons come from the source in brackets, which was removed, is switched off or has no address, so nobody can say whether there is a new version. They still work. To get updates, turn the source on or add it again in Desktop Mode, or install the app from another source |
 | "Not known" | The last check did not reach everything, or the app has no working source, so the plugin does not say that the app is up to date. The main page has the reason |
 | "There is not enough free space. …" | Free some space, for example with **Unused add-ons**, and try again. The old version still works |
 | "The download failed. …" | Check the network and update again. What was already downloaded is used |

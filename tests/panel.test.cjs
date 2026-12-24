@@ -292,9 +292,9 @@ test('add-ons held back in Flatpak are named', async () => {
 });
 
 test('what has no working source is named and never called up to date', async () => {
-  const lost = name => ({ key: app(name).key, name });
+  const lost = (name, source = 'flathub') => ({ key: app(name).key, name, source });
   const p = await open({ unreachable: [lost('One')], installed: [known('One')], apps: [app('Two', { skipped: true })] });
-  assert.equal(find(p.panel(), 'Field', 'Cannot be checked').props.description, 'One. It has no working source.');
+  assert.equal(find(p.panel(), 'Field', 'Cannot be checked').props.description, 'One. No working source (flathub).');
   assert.ok(p.text().includes('Nothing else to update') && !p.text().includes('Everything is up to date'));
   // the page was opened while the app had an update
   p.answers.state = { apps: [app('One')], installed: [known('One')] };
@@ -305,14 +305,16 @@ test('what has no working source is named and never called up to date', async ()
   p.h.emit('changed');
   await settle();
   assert.ok(p.text().includes('Not known') && !p.text().includes('Up to date'));
-  const q = await open({ unreachable: [lost('One'), lost('Two')] });
-  assert.equal(find(q.panel(), 'Field', 'Cannot be checked').props.description, 'One and Two. They have no working source.');
+  // every item is named, by its source; two branches of one add-on have one name
+  const q = await open({ unreachable: [lost('A'), lost('B'), lost('X', 'beta'), lost('C'), lost('D'), lost('D'), lost('Old', '')] });
+  const rows = all(q.panel()).filter(n => n.type === 'Field' && n.props.label === 'Cannot be checked').map(n => n.props.description);
+  assert.deepEqual(rows, ['A, B, C, D. No working source (flathub).', 'X. No working source (beta).', 'Old. No working source.']);
 });
 
 test('add-ons without a working source are not called up to date', async () => {
   const p = await open({ addons: [addons] });
   p.enter('Add-ons');
-  p.answers.state = { unreachable: [{ key: 'system:runtime/io.x.Codecs/x86_64/1', name: 'Codecs' }] };
+  p.answers.state = { unreachable: [{ key: 'system:runtime/io.x.Codecs/x86_64/1', name: 'Codecs', source: 'flathub' }] };
   p.h.emit('changed');
   await settle();
   assert.ok(p.text().includes('Nothing else to update') && !p.text().includes('Up to date'));

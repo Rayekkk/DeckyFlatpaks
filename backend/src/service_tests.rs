@@ -1278,9 +1278,9 @@ fn what_has_no_working_source_is_named_and_is_no_problem() {
     assert_eq!(
         state["unreachable"],
         json!([
-            {"key": key("io.x.Old"), "name": "Old (system)"},
-            {"key": addon, "name": "Codecs"},
-            {"key": user, "name": "Old (user)"},
+            {"key": key("io.x.Old"), "name": "Old (system)", "source": "gone"},
+            {"key": addon, "name": "Codecs", "source": "gone"},
+            {"key": user, "name": "Old (user)", "source": "gone"},
         ])
     );
     // the rest is known, and nobody is warned for good
