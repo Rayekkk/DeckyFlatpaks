@@ -17,7 +17,7 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [dependencies]
-deckykit = { git = "https://github.com/Rayekkk/DeckyKit-RS", tag = "v1.0.0", version = "=1.0.0", features = ["update"] }
+deckykit = { git = "https://github.com/Rayekkk/DeckyKit-RS", tag = "v1.1.0", version = "=1.1.0", features = ["update"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 tokio = { version = "1", default-features = false, features = ["rt", "macros", "net", "time", "process", "io-util"] }
@@ -26,7 +26,7 @@ tokio = { version = "1", default-features = false, features = ["rt", "macros", "
 nix = { version = "0.30", default-features = false, features = ["fs", "process", "signal", "term", "user"] }
 
 [dev-dependencies]
-deckykit = { git = "https://github.com/Rayekkk/DeckyKit-RS", tag = "v1.0.0", version = "=1.0.0", features = ["testing"] }
+deckykit = { git = "https://github.com/Rayekkk/DeckyKit-RS", tag = "v1.1.0", version = "=1.1.0", features = ["testing"] }
 proptest = { version = "1", default-features = false, features = ["std"] }
 
 [lints]

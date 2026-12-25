@@ -148,6 +148,7 @@ fn plugin<C: Console + 'static>(service: Rc<Service<C>>, ready: Ready) -> Plugin
 }
 
 fn main() {
+    dk::plugin::relay_if_asked(); // first: under Decky Loader main runs twice
     let folders = (
         dk::plugin::settings_dir(),
         dk::plugin::runtime_dir(),
